@@ -68,9 +68,19 @@ For two displays, Rust Replay uses the earlier of the two video endpoints and th
 | Disk | Temporary files in the chosen folder are reused as the buffer rolls |
 | Continuous | Writes one file per display without a replay buffer |
 
-The panel estimates storage and hourly writes. Drivers, FFmpeg and Windows file caching can use additional RAM. Replay saves and trims copy encoded streams. In **Library**, enter start and end times in seconds. Zero for the end keeps the rest of the clip. **Save a copy** preserves the original and aligns the start to a keyframe.
+The panel estimates storage and hourly writes. Drivers, FFmpeg and Windows file caching can use additional RAM. Replay saves and trims copy encoded streams.
 
 **Library limit** counts `Replay *.mp4` in the selected folder. Zero disables the quota. Rust Replay checks available space and stops writing at the limit. It never deletes old clips to make room. After a display change or sleep it starts a fresh buffer when the selected outputs return. An interrupted recording keeps complete fragments where possible. Failed replay encoders get up to three restart attempts after startup.
+
+### Trim a clip
+
+1. Open **Library** and pick a clip. Drag the orange handles to set the start and end. The dimmed sections are outside the selection.
+2. Click the filmstrip to seek. **Space** plays or pauses the selection. **Home** jumps to its start. **Reset** restores the full clip.
+3. **Save a copy** creates a new MP4 in the same folder. **Replace original** asks for confirmation, checks the output and replaces the source under the same name.
+
+Use **← / →** for 50 ms steps. Hold **Shift** to adjust the left edge or **Ctrl** to adjust the right edge. **I** and **O** set the edges at the playhead.
+
+Preview runs at up to 24 FPS with the first audio track. Export keeps the original encoded streams and all audio tracks. MP4 edit lists align playback between keyframes. A player that ignores them may show earlier frames, and the file can contain hidden pre-roll. Avoid using lossless trimming to remove sensitive footage.
 
 <details>
 <summary><strong>Updates and settings</strong></summary>
