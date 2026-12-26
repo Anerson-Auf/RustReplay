@@ -7,67 +7,68 @@
 
 <p align="center">
   <a href="https://github.com/Anerson-Auf/RustReplay/releases/latest"><img src="docs/download.en.svg" width="216" alt="Download Rust Replay"></a><br>
-  <sub><a href="README.ru.md" lang="ru">Русский</a> &nbsp; · &nbsp; Windows 10/11 x64 &nbsp; · &nbsp; NVIDIA NVENC / AMD AMF &nbsp; · &nbsp; FFmpeg</sub>
+  <sub><a href="README.ru.md" lang="ru">Русский</a> &nbsp; · &nbsp; Windows 10/11 x64 &nbsp; · &nbsp; NVENC / AMF / Quick Sync &nbsp; · &nbsp; FFmpeg</sub>
 </p>
 
 <p align="center">
   <img src="docs/window.png" width="484" alt="Rust Replay panel set to capture both displays at 120 FPS with a ten-minute disk buffer">
 </p>
 
-## Your first replay
+## First capture
 
-1. Install [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) with `ddagrab` and either `h264_nvenc` or `h264_amf`. On Windows you can run `winget install --id Gyan.FFmpeg -e`.
-2. Download the file ending in `-setup.exe` from the [latest release](https://github.com/Anerson-Auf/RustReplay/releases/latest). The other EXE runs without installation.
-3. Launch Rust Replay. It starts in the system tray with capture off. Press <kbd>Alt</kbd> + <kbd>Z</kbd> or click the tray icon to open the panel in the top-right corner of the display under your pointer.
-4. Click **Choose folder**, select a display, and turn on **Mic** if you want to record your voice. Click **Start replay** and press <kbd>Esc</kbd> to hide the panel.
-5. Press <kbd>Alt</kbd> + <kbd>F10</kbd> after a moment worth keeping. A system chime confirms the save. Click **Open** to see your clips.
+1. Download the **setup.exe** from [Releases](https://github.com/Anerson-Auf/RustReplay/releases/latest). Open Rust Replay from the tray or press **Alt + Z**.
+2. Click **Choose folder**. Select a display on **Replay**, or pick a running game in **Video → Capture target**.
+3. Choose your audio sources. The microphone stays off until you enable it.
+4. Click **Start replay** and hide the panel with **Esc**. Press **Alt + F10** to keep a clip. A short sound and a notification confirm a successful save. **Library** opens the preview and trim controls.
 
-The language menu in the header offers **System default**, **English** and **Русский**. System default follows your Windows display language at startup and falls back to English for unsupported languages.
+Rust Replay uses an existing FFmpeg when possible. Native display capture works with FFmpeg 7.1.1 and `ddagrab`. Window capture and resizing use `gfxcapture` with HWND support. If FFmpeg is missing or lacks this filter, the panel offers to download [Gyan FFmpeg 9.1](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) once. The app verifies the 264 MB archive against a pinned SHA-256 and installs two executables under `%LOCALAPPDATA%\Rust Replay\tools`. This leaves the system PATH unchanged. Start recording again after installation.
+
+### Default controls
 
 | Action | Shortcut |
 | --- | --- |
-| Show or hide settings | <kbd>Alt</kbd> + <kbd>Z</kbd> |
-| Start or stop replay | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>F10</kbd> |
-| Save a clip | <kbd>Alt</kbd> + <kbd>F10</kbd> |
-| Hide settings | <kbd>Esc</kbd> or click outside |
-| Quit | Right-click the tray icon → **Quit** |
+| Open or hide the panel | **Alt + Z** |
+| Start or stop capture | **Alt + Shift + F10** |
+| Save the whole buffer | **Alt + F10** |
+| Save up to 15 seconds, 1 minute or 5 minutes | **Alt + F7**, **Alt + F8**, **Alt + F9** |
+| Push-to-talk when enabled | Hold **V** |
+| Hide settings | **Esc** or click outside |
 
-If another overlay owns Alt + Z, Rust Replay tries **Alt + Shift + Z**. The panel and tray menu show the available shortcut. The tray menu also lets you start, stop and save without hotkeys.
+Open **Controls** to rebind a shortcut. Press Backspace to clear it. If Alt + Z is taken, the app tries Alt + Shift + Z. The screenshot shows custom bindings. This tab also controls Windows startup, the save sound and the corner used for the panel and notifications. The language menu follows Windows by default, with English and Russian overrides.
 
-**Displays.** Capture includes the entire display, including notifications and other windows. **Both displays** saves two native-resolution MP4s with the same timestamp and separate `- 1` and `- 2` suffixes. The bitrate applies to each display. Both outputs must be available on the default graphics adapter, with two simultaneous encoding sessions supported.
+### Video and games
 
-**Audio.** Enable **System** and **Mic** independently. Rust Replay uses the default Windows devices at capture start. When both are on, it mixes them into one stereo AAC track at 48 kHz. Both clips share the same mix. The microphone is off by default. Toggle **Chime** to mute save confirmations.
+- **Instant replay** keeps a rolling 15-second to 10-minute window. All save shortcuts use the same buffer. A clip starts at the preceding keyframe and can only include footage still buffered. Stop clears unsaved footage.
+- **Continuous** writes fragmented MP4 directly to the chosen folder until you stop. Both displays produce separate files. The bitrate applies to each display.
+- **Game capture** targets a window belonging to the selected executable. Close other windows of the same executable first. Capture stops when the game closes. Rust Replay requests capture exclusion for its own panel and save overlay. Test protected or exclusive fullscreen games in borderless mode.
+- Set codec, frame rate, bitrate, sound and resolution, then choose **Save for this game**. Enable **Auto replay on launch** to start a saved profile when its game enters the foreground. Stopping manually suppresses automatic restart for that process. The profile includes the recording mode and microphone state.
+- Enter **1–240 FPS** and **1–150 Mbps** with the keyboard, then press Enter. Choose native resolution or 720p, 1080p, 1440p or 2160p with aspect-preserving scaling. Adaptive FPS uses variable timestamps to avoid filling gaps with repeated frames. Actual rates depend on the source, display and GPU.
 
-## Where to keep the buffer
+| Encoder | Video path |
+| --- | --- |
+| NVIDIA NVENC | D3D11 capture and GPU scaling feed the encoder without a raw-frame download |
+| AMD AMF | CPU conversion from BGRA to NV12 for compatibility |
+| Intel Quick Sync | NV12 input to the QSV hardware encoder |
 
-| Mode | During capture | When saving |
-| --- | --- | --- |
-| **RAM** | Keeps compressed video and audio in memory | Writes the MP4 to your folder |
-| **Disk** | Reuses temporary files in your folder | Needs room for the buffer and the MP4 at the same time |
+**Auto** uses the primary adapter. H.264, HEVC and AV1 need encoding support in the selected GPU, driver and FFmpeg build. There is no software encoding fallback. H.264 and HEVC have been tested on NVIDIA. The AV1 container tests use synthetic software-encoded input. AMF, QSV and hardware AV1 still need device testing.
 
-Start with RAM for short replays. If you need longer clips and memory is tight, switch to disk. Check the estimated hourly writes first. Disk mode writes continuously, even when you never save a clip.
+### Sound
 
-The panel estimates buffer and file sizes. FFmpeg, the app and graphics drivers use additional memory. Windows may cache temporary files. Rust Replay checks free space on the selected drive. If that drive is unavailable, the app reports an error.
+**Audio** lets you set playback, Discord and microphone gain from 0 to 200%. Choose the system mix, exclude one running app, or isolate game audio. App isolation uses Windows process loopback on Windows 11. When Discord is separate, it is removed from system playback. Choose game-only audio to isolate Discord alongside other applications.
 
-Save any moment you want to keep before stopping. Stopping clears unsaved footage. You can then change settings or click **Change** to pick another folder.
+Enable **Mix + separate** with multiple sources to keep the default stereo mix and individual AAC tracks for editing. Noise reduction and push-to-talk apply to the microphone. The panel flags an A/V timestamp difference above 120 ms.
 
-<details>
-<summary><strong>Frame rates and graphics cards</strong></summary>
+### Storage and recovery
 
-- Choose a target of 30, 60, 120 or 240 FPS. Capture can repeat frames when the display refresh rate, game frame rate or capture throughput falls below the target. Start with 30 FPS at 8 Mbps.
-- **Auto** selects an encoder based on the primary Windows display adapter. On NVIDIA, [ddagrab](https://ffmpeg.org/ffmpeg-filters.html#ddagrab) sends D3D11 frames to NVENC. The [AMD AMF](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/wiki/Build-FFmpeg-with-AMF-Support) path converts BGRA to NV12 on the CPU for FFmpeg 7 compatibility. Radeon hardware testing is still pending.
-- Select an encoder manually if detection fails. There is no software H.264 fallback.
+| Mode | Cost |
+| --- | --- |
+| RAM | Compressed fragments stay in memory until a save |
+| Disk | Temporary files in the chosen folder are reused as the buffer rolls |
+| Continuous | Writes one file per display without a replay buffer |
 
-</details>
+The panel estimates storage and hourly writes. Drivers, FFmpeg and Windows file caching can use additional RAM. Replay saves and trims copy encoded streams. In **Library**, enter start and end times in seconds. Zero for the end keeps the rest of the clip. **Save a copy** preserves the original and aligns the start to a keyframe.
 
-<details>
-<summary><strong>How capture works</strong></summary>
-
-Rust manages a rolling buffer of compressed MPEG-TS packets. Each group starts with a keyframe. Once the buffer fills, the oldest group expires. Disk mode keeps the current group in memory and moves each completed group to a temporary file. Saving holds references to those groups until the clip is complete.
-
-FFmpeg remuxes the streams into MP4 without re-encoding. Keyframe boundaries can change clip length by about one second. While the buffer fills, saving keeps the available portion. A background thread releases capture resources when you stop.
-
-</details>
+**Library limit** counts `Replay *.mp4` in the selected folder. Zero disables the quota. Rust Replay checks available space and stops writing at the limit. It never deletes old clips to make room. After a display change or sleep it starts a fresh buffer when the selected outputs return. An interrupted recording keeps complete fragments where possible. Failed replay encoders get up to three restart attempts after startup.
 
 <details>
 <summary><strong>Updates and settings</strong></summary>
@@ -90,7 +91,7 @@ cargo test --locked -p rust-replay --bin rust-replay -j 2
 cargo build --locked --release -p rust-replay --bin rust-replay -j 2
 ```
 
-The optional NVENC test requires an NVIDIA GPU and both FFmpeg and FFprobe on PATH. It generates two temporary clips, checks their tracks and decodes each result.
+The optional NVENC test generates three clips, checks their tracks and decodes each result. It requires NVIDIA hardware, FFmpeg with libaom and FFprobe.
 
 ```powershell
 cargo test --locked -p rust-replay --bin rust-replay -j 2 nvenc_round_trip -- --ignored --nocapture
