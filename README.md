@@ -34,14 +34,16 @@ Rust Replay uses an existing FFmpeg when possible. Native display capture works 
 | Push-to-talk when enabled | Hold **V** |
 | Hide settings | **Esc** or click outside |
 
-Open **Controls** to rebind a shortcut. Press Backspace to clear it. If Alt + Z is taken, the app tries Alt + Shift + Z. The screenshot shows custom bindings. This tab also controls Windows startup, the save sound and the corner used for the panel and notifications. The language menu follows Windows by default, with English and Russian overrides.
+Open **Controls** to rebind a shortcut. Press Backspace to clear it. If Alt + Z is taken, the app tries Alt + Shift + Z. The screenshot shows custom bindings. This tab also controls the save sound and the corner used for the panel and notifications. The language menu follows Windows by default, with English and Russian overrides.
+
+Check **Replay → Start with Windows** to open Rust Replay in the tray when you sign in. This setting is optional. Recording a game automatically has its own switch under **Video → Auto record games**.
 
 ### Video and games
 
 - **Instant replay** keeps a rolling 15-second to 10-minute window. All save shortcuts use the same buffer. A clip starts at the preceding keyframe and can only include footage still buffered. Stop clears unsaved footage.
 - **Continuous** writes fragmented MP4 directly to the chosen folder until you stop. Both displays produce separate files. The bitrate applies to each display.
 - **Game capture** targets a window belonging to the selected executable. Close other windows of the same executable first. Capture stops when the game closes. Rust Replay requests capture exclusion for its own panel and save overlay. Test protected or exclusive fullscreen games in borderless mode.
-- Set codec, frame rate, bitrate, sound and resolution, then choose **Save for this game**. Enable **Auto replay on launch** to start a saved profile when its game enters the foreground. Stopping manually suppresses automatic restart for that process. The profile includes the recording mode and microphone state.
+- Set codec, frame rate, bitrate, sound and resolution, then choose **Save for this game**. Enable **Auto record games** to start a saved profile when its game enters the foreground. Stopping manually suppresses automatic restart for that process. The profile includes the recording mode and microphone state.
 - Enter **1–240 FPS** and **1–150 Mbps** with the keyboard, then press Enter. Choose native resolution or 720p, 1080p, 1440p or 2160p with aspect-preserving scaling. Adaptive FPS uses variable timestamps to avoid filling gaps with repeated frames. Actual rates depend on the source, display and GPU.
 
 | Encoder | Video path |
