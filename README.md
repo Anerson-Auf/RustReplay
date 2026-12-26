@@ -85,7 +85,7 @@ Preview runs at up to 24 FPS with the first audio track. Export keeps the origin
 <details>
 <summary><strong>Updates and settings</strong></summary>
 
-This repository is private. Install [GitHub CLI](https://cli.github.com/) and run `gh auth login` with an account that can access RustReplay to enable updates. Recording works without GitHub CLI.
+Install [GitHub CLI](https://cli.github.com/) and run `gh auth login` for in-app updates. You can also download the latest setup file from Releases. Recording works without GitHub CLI.
 
 Release builds check GitHub Releases at startup. Click **Update to…** to install an available version. Rust Replay checks the file size and SHA-256 against the release metadata and replaces the executable. Quit from the tray and relaunch to finish. The executable directory must be writable.
 

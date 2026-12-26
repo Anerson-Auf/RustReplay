@@ -1,0 +1,13 @@
+name = "Rust Replay"
+repository = "https://github.com/Anerson-Auf/RustReplay"
+description = "Save recent gameplay as MP4 clips on Windows. Buffer one or two displays in memory or on disk. Requires FFmpeg and a supported hardware video encoder."
+category = "games"
+gui = true
+icon = "https://raw.githubusercontent.com/Anerson-Auf/RustReplay/HEAD/assets/icon.png"
+keywords = ["instant replay", "NVENC", "AMF", "Quick Sync", "microphone", "highlights", "game capture"]
+
+[install.windows]
+type = "exe"
+asset_pattern = "RustReplay-*-windows-x64-setup.exe"
+arches = ["x86_64"]
+emulation = false
