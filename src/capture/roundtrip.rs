@@ -4,8 +4,18 @@ use serde_json::Value;
 use std::fs;
 
 fn render(encoder: Encoder, width: u32, split: bool) -> Result<Vec<u8>> {
+    render_pattern(encoder, width, split, None)
+}
+
+fn render_pattern(
+    encoder: Encoder,
+    width: u32,
+    split: bool,
+    frame_gap: Option<u32>,
+) -> Result<Vec<u8>> {
     let s = Settings {
         encoder,
+        adaptive: frame_gap.is_some(),
         both: true,
         game_audio: split,
         discord: split,
@@ -21,6 +31,9 @@ fn render(encoder: Encoder, width: u32, split: bool) -> Result<Vec<u8>> {
     };
     cmd.args(["-f", "lavfi", "-i", audio, "-t", "5.75"]);
     let mut pattern = format!("testsrc2=size={width}x180:rate=30");
+    if let Some(gap) = frame_gap {
+        pattern.push_str(&format!(",setpts='PTS+{gap}*gte(N,30)'"));
+    }
     if encoder == Encoder::Amd {
         pattern.push_str(",format=bgra,format=nv12");
     }
@@ -148,6 +161,25 @@ fn pair(encoder: Encoder) -> Result<()> {
 #[ignore = "requires FFmpeg, FFprobe and two NVENC sessions"]
 fn nvenc_pair() -> Result<()> {
     pair(Encoder::Nvidia)
+}
+
+#[test]
+#[ignore = "requires FFmpeg, FFprobe and NVENC"]
+fn adaptive_keyframe_one_frame_late_does_not_add_a_second() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fast = render_pattern(Encoder::Nvidia, 320, false, Some(0))?;
+    let slow = render_pattern(Encoder::Nvidia, 384, false, Some(1))?;
+    let rings = [ring_at(&fast, 52, None)?, ring_at(&slow, 50, None)?];
+    save_batch(&rings, dir.path(), 2, 0)?;
+    let files = library::clips(dir.path())?;
+    assert_eq!(files.len(), 2);
+    for file in files {
+        let tracks = probe(&file)?;
+        assert_eq!(tracks[0]["nb_frames"], "57");
+        let seconds = tracks[1]["duration"].as_str().unwrap().parse::<f64>()?;
+        assert!((seconds - 1.9).abs() < 0.045);
+    }
+    Ok(())
 }
 
 #[test]

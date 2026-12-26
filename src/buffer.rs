@@ -229,13 +229,9 @@ impl Buffer {
     }
 
     pub fn snapshot(&self, seconds: u32) -> Result<Clip> {
-        let start = self.ready_start()?;
-        self.clip(
-            self.end
-                .saturating_sub(u64::from(seconds) * CLOCK)
-                .max(start),
-            self.end,
-        )
+        self.ready_start()?;
+        let target = self.end.saturating_sub(u64::from(seconds) * CLOCK);
+        self.clip(self.keyframe(target), self.end)
     }
 
     pub fn snapshot_pair(&self, other: &Self, seconds: u32) -> Result<[Clip; 2]> {
@@ -249,15 +245,35 @@ impl Buffer {
             )
         );
         let target = end.saturating_sub(u64::from(seconds) * CLOCK).max(earliest);
-        Ok([self.clip(target, end)?, other.clip(target, end)?])
+        let left = self.keyframe(target);
+        let right = other.keyframe(target);
+        let anchor = self.groups[left].pts.max(other.groups[right].pts);
+        Ok([
+            self.clip(self.aligned_keyframe(left, anchor, end), end)?,
+            other.clip(other.aligned_keyframe(right, anchor, end), end)?,
+        ])
     }
 
-    fn clip(&self, target: u64, end: u64) -> Result<Clip> {
-        let start = self
-            .groups
+    fn keyframe(&self, target: u64) -> usize {
+        self.groups
             .iter()
             .rposition(|g| g.pts <= target)
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    fn aligned_keyframe(&self, index: usize, anchor: u64, end: u64) -> usize {
+        // A variable-rate keyframe just beyond the cut is closer than an entire extra GOP.
+        if self.groups.get(index + 1).is_some_and(|next| {
+            end.saturating_sub(next.pts) >= CLOCK / 2
+                && next.pts.abs_diff(anchor) < self.groups[index].pts.abs_diff(anchor)
+        }) {
+            index + 1
+        } else {
+            index
+        }
+    }
+
+    fn clip(&self, start: usize, end: u64) -> Result<Clip> {
         let mut blocks = Vec::with_capacity(self.groups.len() - start + 1);
         blocks.push(Block::Memory(self.init.clone()));
         let mut stop = self.groups[start].pts;

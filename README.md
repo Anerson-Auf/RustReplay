@@ -60,7 +60,7 @@ Enable <strong>Mix + separate</strong> with multiple sources to keep the default
 
 ### Storage and recovery
 
-For two displays, Rust Replay uses the earlier of the two video endpoints and the same requested time range for both clips. Each clip starts at a keyframe and includes only complete fragments. If the second save fails, the first MP4 stays in the folder.
+For two displays, Rust Replay uses the earlier of the two video endpoints and the same requested time range for both clips. Each clip contains only complete fragments. If keyframes fall on opposite sides of the requested start, Rust Replay can choose the next keyframe on one display to keep the starts closer together. If the second save fails, the first MP4 stays in the folder.
 
 | Mode | Cost |
 | --- | --- |
