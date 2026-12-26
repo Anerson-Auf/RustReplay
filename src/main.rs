@@ -10,9 +10,11 @@ mod capture;
 mod config;
 mod controls;
 mod directory;
+mod editor;
 mod keys;
 mod library;
 mod mp4;
+mod preview;
 mod tools;
 mod update;
 mod window;
@@ -70,7 +72,11 @@ fn confirmation() {
 enum Event {
     Stopped(Result<Option<String>>),
     Clips(PathBuf, bool, Result<Vec<PathBuf>>),
-    Preview(PathBuf, u32, Result<Vec<u8>>),
+    Loaded(u64, Result<editor::Media>),
+    Frame(u64),
+    Tile(u64, usize, Vec<u8>),
+    Ended(u64, u64, Result<()>),
+    Trimmed(bool, Result<editor::Export>),
     Picked(Result<Option<PathBuf>>),
     Space(PathBuf, Option<u64>),
     Saved(Result<String>),
@@ -99,6 +105,7 @@ struct App {
     dispatch: Dispatch,
     view: View,
     capture: Option<capture::Session>,
+    viewer: Option<preview::Viewer>,
     exiting: bool,
     offer: Option<update::Update>,
     installing: bool,
@@ -336,7 +343,11 @@ impl App {
             80..=82 => {
                 self.view.s.language = locale::OPTIONS[id - LANG_OPT];
                 self.view.s.language.apply();
-                self.view.notice = self.hint();
+                self.view.notice = if self.view.page == 4 {
+                    controls::trim_hint()
+                } else {
+                    self.hint()
+                };
                 self.store()?;
             }
             CHIME => {
@@ -483,24 +494,81 @@ impl App {
                 } else {
                     return Ok(());
                 };
-                self.view.gallery = library::Gallery {
-                    file: paths.get(index).cloned(),
-                    index,
-                    items: std::sync::Arc::new(paths),
-                    ..Default::default()
-                };
-                self.preview();
+                self.select_index(std::sync::Arc::new(paths), index, None);
             }
-            Event::Preview(path, start, result) => {
-                let g = &mut self.view.gallery;
-                if g.file.as_ref() == Some(&path) && g.start == start {
+            Event::Loaded(key, result) => {
+                if self.viewer.as_ref().is_some_and(|p| p.key == key) {
+                    let g = &mut self.view.gallery;
+                    g.loading = false;
                     match result {
-                        Ok(data) => g.preview = Some(std::sync::Arc::new(data)),
-                        Err(e) => {
-                            g.preview = None;
-                            self.view.notice = e.to_string();
+                        Ok(media) => {
+                            g.range = editor::Range::full(media.duration);
+                            g.media = Some(media);
                         }
+                        Err(e) => self.view.notice = e.to_string(),
                     }
+                }
+            }
+            Event::Tile(key, i, data) => {
+                if self.viewer.as_ref().is_some_and(|p| p.key == key) {
+                    self.view.gallery.tiles[i] = Some(std::sync::Arc::new(data));
+                }
+            }
+            Event::Frame(key) => {
+                if let Some(player) = &self.viewer
+                    && player.key == key
+                    && let Some(frame) = player.take()
+                {
+                    let g = &mut self.view.gallery;
+                    if g.playing {
+                        g.range.head = frame.at;
+                    }
+                    g.preview = Some(frame.data);
+                }
+            }
+            Event::Ended(key, seq, result) => {
+                if self
+                    .viewer
+                    .as_ref()
+                    .is_some_and(|p| p.key == key && p.current(seq))
+                {
+                    let g = &mut self.view.gallery;
+                    g.playing = false;
+                    g.range.head = g.range.end;
+                    if let Err(e) = result {
+                        self.view.notice = e.to_string();
+                    }
+                }
+            }
+            Event::Trimmed(replace, result) => {
+                self.view.saving = false;
+                self.space();
+                let editor::Export {
+                    path,
+                    media,
+                    first_frame,
+                } = result?;
+                if self.view.s.chime {
+                    confirmation();
+                }
+                let name = apps::name(&path);
+                self.view.notice = if replace {
+                    tr_format!("Original replaced · {name}", "Оригинал заменён · {name}")
+                } else {
+                    tr_format!("Copy saved · {name}", "Копия сохранена · {name}")
+                };
+                self.window.saved(&name, self.view.options.corner);
+                if self.view.page == 4 && path.parent() == self.view.folder.as_deref() {
+                    let mut paths = self.view.gallery.items.as_ref().clone();
+                    let index = paths.iter().position(|p| *p == path).unwrap_or_else(|| {
+                        paths.insert(0, path);
+                        0
+                    });
+                    self.select_index(
+                        std::sync::Arc::new(paths),
+                        index,
+                        Some((media, first_frame)),
+                    );
                 }
             }
             Event::Stopped(result) => {
@@ -556,6 +624,8 @@ impl App {
                 self.view.picking = false;
                 self.window.show();
                 if let Some(path) = result? {
+                    self.viewer = None;
+                    self.view.gallery = Default::default();
                     self.view.folder = Some(path);
                     self.view.free = None;
                     self.store()?;
@@ -577,7 +647,10 @@ impl App {
                 }
                 self.view.notice = tr_format!("Saved   ·   {name}", "Сохранено   ·   {name}");
                 self.window.saved(&name, self.view.options.corner);
-                if self.view.page == 4 {
+                if self.view.page == 4
+                    && !self.view.gallery.range.changed()
+                    && !self.view.gallery.playing
+                {
                     self.browse(false)?;
                 }
             }
@@ -671,6 +744,7 @@ fn run() -> Result<()> {
             ..Default::default()
         },
         capture: None,
+        viewer: None,
         exiting: false,
         offer: None,
         installing: false,
@@ -713,11 +787,35 @@ fn run() -> Result<()> {
             let mut dirty = true;
             match msg.message {
                 WAKE => {
+                    dirty = false;
+                    let mut frame = false;
                     while let Ok(event) = rx.try_recv() {
+                        if matches!(event, Event::Frame(_) | Event::Tile(..)) {
+                            frame = true;
+                        } else {
+                            dirty = true;
+                        }
                         let result = app.event(event);
                         app.report(result);
                     }
+                    if !dirty && frame && app.view.page == 4 {
+                        app.window.render(&app.view, true);
+                    }
                 }
+                SCRUB => {
+                    let changed = app.view.gallery.range.changed();
+                    let playing = app.view.gallery.playing;
+                    app.scrub(msg.wParam, msg.lParam as i32);
+                    if app.view.page == 4
+                        && msg.wParam == WM_MOUSEMOVE as usize
+                        && !playing
+                        && changed == app.view.gallery.range.changed()
+                    {
+                        app.window.render(&app.view, true);
+                        dirty = false;
+                    }
+                }
+                PAUSE_PREVIEW => app.pause_preview(),
                 ACTION => {
                     if msg.wParam == controls::RESET && msg.lParam == 4 {
                         app.sleeping = true;
@@ -743,12 +841,27 @@ fn run() -> Result<()> {
                     app.refresh();
                     dirty = false;
                 }
+                WM_KEYDOWN
+                    if app.view.page == 4
+                        && matches!(
+                            msg.wParam as u16,
+                            VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_I | VK_O | VK_SPACE
+                        ) =>
+                {
+                    if msg.wParam as u16 != VK_SPACE || (msg.lParam & (1 << 30)) == 0 {
+                        app.transport(msg.wParam as u32);
+                    }
+                }
                 WM_KEYDOWN if msg.wParam == VK_ESCAPE as usize => {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
                 WM_KEYDOWN if msg.wParam == VK_RETURN as usize => {
                     let focus = GetFocus();
-                    let id = if focus == hwnd || focus.is_null() {
+                    let id = if app.view.page == 4
+                        && (focus == hwnd || focus.is_null() || GetDlgCtrlID(focus) == TRACK as i32)
+                    {
+                        controls::ROW + 2
+                    } else if focus == hwnd || focus.is_null() {
                         TOGGLE
                     } else {
                         GetDlgCtrlID(focus) as usize
@@ -762,6 +875,10 @@ fn run() -> Result<()> {
                     }
                     dirty = false;
                 }
+            }
+            if app.view.gallery.playing && !app.window.visible() {
+                app.pause_preview();
+                dirty = true;
             }
             if dirty {
                 app.window.render(&app.view, false);
@@ -777,7 +894,7 @@ fn run() -> Result<()> {
                 }
                 watching = watch;
             }
-            let visible = app.view.active && app.window.visible();
+            let visible = app.view.page == 0 && app.view.active && app.window.visible();
             if ticking != visible {
                 if visible {
                     SetTimer(hwnd, 1, 500, None);

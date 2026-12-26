@@ -88,130 +88,193 @@ impl Recording {
         Ok(name)
     }
 }
+use crate::{
+    Event,
+    editor::{Handle, Media, Range},
+    preview::{self, Viewer},
+};
+use std::sync::Arc;
+
 #[derive(Clone, Default)]
 pub struct Gallery {
-    pub items: std::sync::Arc<Vec<PathBuf>>,
+    pub items: Arc<Vec<PathBuf>>,
     pub index: usize,
     pub file: Option<PathBuf>,
-    pub preview: Option<std::sync::Arc<Vec<u8>>>,
-    pub start: u32,
-    pub end: u32,
-}
-
-pub fn preview(path: &Path, start: u32) -> Result<Vec<u8>> {
-    let out=crate::capture::ffmpeg()?.args(["-threads","1","-ss",&start.to_string(),"-i"]).arg(path)
-        .args(["-an","-frames:v","1","-filter_threads","1","-vf","scale=336:188:force_original_aspect_ratio=decrease,pad=336:188:(ow-iw)/2:(oh-ih)/2,format=bgra","-f","rawvideo","pipe:1"]).output()?;
-    ensure!(
-        out.status.success() && out.stdout.len() == 336 * 188 * 4,
-        tr("Preview unavailable", "Предпросмотр недоступен")
-    );
-    Ok(out.stdout)
-}
-
-pub fn trim(source: &Path, start: u32, end: u32, quota: u64) -> Result<String> {
-    ensure!(
-        end == 0 || end > start,
-        tr("End must follow start", "Конец должен быть позже начала")
-    );
-    let dir = source.parent().context("MP4")?;
-    let len = source.metadata()?.len();
-    // Stream copy can seek back to the last keyframe even when start is past EOF.
-    if start > 0 {
-        preview(source, start).context(tr(
-            "No video at the selected start time",
-            "В выбранной точке начала нет видео",
-        ))?;
-    }
-    config::check_space(dir, len + 16 * 1024 * 1024)?;
-    check(len, budget(dir, quota)?)?;
-    let file = tempfile::Builder::new().suffix(".part").tempfile_in(dir)?;
-    let mut cmd = crate::capture::ffmpeg()?;
-    cmd.args([
-        "-xerror",
-        "-abort_on",
-        "empty_output_stream",
-        "-y",
-        "-ss",
-        &start.to_string(),
-        "-i",
-    ])
-    .arg(source);
-    if end > 0 {
-        cmd.args(["-t", &(end - start).to_string()]);
-    }
-    let out = cmd
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-c",
-            "copy",
-            "-avoid_negative_ts",
-            "make_zero",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-        ])
-        .arg(file.path())
-        .output()?;
-    ensure!(
-        out.status.success() && file.as_file().metadata()?.len() > 1024,
-        tr(
-            "Check the clip and trim range",
-            "Проверьте клип и границы обрезки"
-        )
-    );
-    check(file.as_file().metadata()?.len(), budget(dir, quota)?)?;
-    let name = format!("{} - Trim.mp4", crate::capture::timestamp());
-    file.persist_noclobber(dir.join(&name))?;
-    Ok(name)
+    pub preview: Option<Arc<Vec<u8>>>,
+    pub tiles: [Option<Arc<Vec<u8>>>; preview::TILES],
+    pub media: Option<Media>,
+    pub range: Range,
+    pub playing: bool,
+    pub loading: bool,
 }
 
 impl crate::App {
-    pub fn select_clip(&mut self, delta: isize) {
+    pub fn select_index(
+        &mut self,
+        items: Arc<Vec<PathBuf>>,
+        index: usize,
+        loaded: Option<(Media, Vec<u8>)>,
+    ) {
+        let file = items.get(index).cloned();
+        self.view.gallery = Gallery {
+            items,
+            index,
+            file: file.clone(),
+            loading: file.is_some(),
+            ..Default::default()
+        };
         let g = &mut self.view.gallery;
-        let index = g.index.saturating_add_signed(delta);
-        if index >= g.items.len() {
-            return;
+        if let Some((media, frame)) = loaded {
+            g.range = Range::full(media.duration);
+            g.media = Some(media);
+            g.loading = false;
+            g.preview = Some(Arc::new(frame));
         }
-        g.index = index;
-        g.file = g.items.get(index).cloned();
-        g.preview = None;
-        g.start = 0;
-        g.end = 0;
-        self.preview();
+        self.viewer = file.map(|path| Viewer::open(path, self.dispatch.clone(), g.media));
     }
+
+    pub fn select_clip(&mut self, delta: isize) {
+        let g = &self.view.gallery;
+        let index = g.index.saturating_add_signed(delta);
+        if index < g.items.len() {
+            self.select_index(g.items.clone(), index, None);
+        }
+    }
+
     pub fn browse(&mut self, choose: bool) -> Result<()> {
         if let Some(dir) = self.view.folder.clone() {
             let d = self.dispatch.clone();
-            std::thread::spawn(move || {
-                d.send(crate::Event::Clips(dir.clone(), choose, clips(&dir)))
-            });
+            std::thread::spawn(move || d.send(Event::Clips(dir.clone(), choose, clips(&dir))));
         }
         Ok(())
     }
-    pub fn preview(&self) {
-        if let Some(path) = self.view.gallery.file.clone() {
-            let d = self.dispatch.clone();
-            let start = self.view.gallery.start;
-            std::thread::spawn(move || {
-                let result = preview(&path, start);
-                d.send(crate::Event::Preview(path, start, result))
-            });
+
+    pub fn pause_preview(&mut self) {
+        if self.view.gallery.playing {
+            self.view.gallery.playing = false;
+            if let Some(viewer) = &self.viewer {
+                viewer.cancel();
+            }
         }
     }
-    pub fn trim(&mut self) -> Result<()> {
+
+    pub fn play_selection(&mut self) {
+        if self.view.gallery.playing {
+            self.pause_preview();
+            return;
+        }
+        let g = &mut self.view.gallery;
+        if let Some(viewer) = &self.viewer
+            && g.media.is_some()
+        {
+            if g.range.head >= g.range.end {
+                g.range.head = g.range.start;
+            }
+            g.playing = true;
+            viewer.request(g.range.head, Some(g.range.end));
+        }
+    }
+
+    pub fn show_frame(&self, at: u64) {
+        if let Some(viewer) = &self.viewer {
+            viewer.request(at, None);
+        }
+    }
+
+    pub fn scrub(&mut self, msg: usize, x: i32) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        if self.view.page != 4 || self.view.saving || self.view.gallery.media.is_none() {
+            return;
+        }
+        self.pause_preview();
+        let r = &mut self.view.gallery.range;
+        match msg as u32 {
+            WM_LBUTTONDOWN => {
+                r.grab(x);
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                r.drag = None;
+                return;
+            }
+            WM_MOUSEMOVE if r.drag.is_some() => {}
+            _ => return,
+        }
+        r.drag_to(x);
+        let at = if r.head == r.end {
+            r.end.saturating_sub(40).max(r.start)
+        } else {
+            r.head
+        };
+        self.show_frame(at);
+    }
+
+    pub fn transport(&mut self, key: u32) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        if self.view.saving || self.view.gallery.media.is_none() {
+            return;
+        }
+        if key == VK_SPACE as u32 {
+            self.play_selection();
+            return;
+        }
+        self.pause_preview();
+        let r = &mut self.view.gallery.range;
+        match key as u16 {
+            VK_HOME => r.head = r.start,
+            VK_END => r.head = r.end,
+            VK_I => r.adjust(Handle::In, r.head),
+            VK_O => r.adjust(Handle::Out, r.head),
+            VK_LEFT | VK_RIGHT => {
+                let step = if key == VK_LEFT as u32 { -50 } else { 50 };
+                let (handle, value) = if unsafe { GetKeyState(VK_SHIFT.into()) } < 0 {
+                    (Handle::In, r.start)
+                } else if unsafe { GetKeyState(VK_CONTROL.into()) } < 0 {
+                    (Handle::Out, r.end)
+                } else {
+                    (Handle::Head, r.head)
+                };
+                r.adjust(handle, value.saturating_add_signed(step));
+            }
+            _ => return,
+        }
+        let at = if r.head == r.end {
+            r.end.saturating_sub(40).max(r.start)
+        } else {
+            r.head
+        };
+        self.show_frame(at);
+    }
+
+    pub fn trim(&mut self, replace: bool) -> Result<()> {
+        self.pause_preview();
         let g = &self.view.gallery;
-        let Some(file) = g.file.clone() else {
+        let (Some(file), Some(media)) = (g.file.clone(), g.media) else {
             return Ok(());
         };
-        let (start, end, quota) = (g.start, g.end, self.view.options.quota);
+        let range = g.range;
+        if !range.changed() {
+            return Ok(());
+        }
+        if replace
+            && !self.window.confirm(&tr_format!(
+                "Replace {} with the selected {}? This cannot be undone.",
+                "Заменить {} выделенным фрагментом {}? Отменить замену нельзя.",
+                crate::apps::name(&file),
+                crate::editor::time(range.length())
+            ))
+        {
+            return Ok(());
+        }
+        let quota = self.view.options.quota;
         self.view.saving = true;
-        self.view.notice = tr("Trimming…", "Обрезка…").into();
+        self.view.notice = tr("Saving selection…", "Сохранение фрагмента…").into();
         let d = self.dispatch.clone();
-        std::thread::spawn(move || d.send(crate::Event::Saved(trim(&file, start, end, quota))));
+        std::thread::spawn(move || {
+            d.send(Event::Trimmed(
+                replace,
+                crate::editor::trim(&file, media, range, quota, replace),
+            ))
+        });
         Ok(())
     }
 }

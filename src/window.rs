@@ -17,7 +17,11 @@ use windows_sys::{
         Graphics::{Dwm::*, Gdi::*},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE},
+            Controls::{
+                BPBF_COMPATIBLEBITMAP, BeginBufferedPaint, BufferedPaintInit, BufferedPaintUnInit,
+                DRAWITEMSTRUCT, EndBufferedPaint, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+                WM_MOUSELEAVE,
+            },
             HiDpi::*,
             Input::KeyboardAndMouse::*,
             Shell::*,
@@ -28,6 +32,9 @@ use windows_sys::{
 };
 
 pub const WAKE: u32 = WM_APP + 1;
+pub const SCRUB: u32 = WM_APP + 4;
+pub const PAUSE_PREVIEW: u32 = WM_APP + 5;
+pub const TRACK: usize = ROW + 7;
 pub const ACTION: u32 = WM_APP + 2;
 const TRAY: u32 = WM_APP + 3;
 pub const TOGGLE: usize = 1;
@@ -135,6 +142,19 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     }
 }
 
+fn buffered(dc: HDC, area: &RECT, draw: impl FnOnce(Canvas)) {
+    unsafe {
+        let mut mem = null_mut();
+        let buffer = BeginBufferedPaint(dc, area, BPBF_COMPATIBLEBITMAP, null(), &mut mem);
+        if buffer == 0 {
+            draw(Canvas(dc));
+        } else {
+            draw(Canvas(mem));
+            EndBufferedPaint(buffer, 1);
+        }
+    }
+}
+
 struct Canvas(HDC);
 impl Canvas {
     fn fill(&self, r: RECT, color: u32, border: u32, radius: i32) {
@@ -198,6 +218,139 @@ impl Canvas {
             DeleteObject(font);
         }
     }
+    fn image(&self, r: RECT, width: i32, height: i32, data: &[u8]) {
+        if data.len() != (width * height * 4) as usize {
+            return;
+        }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        unsafe {
+            StretchDIBits(
+                self.0,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                0,
+                0,
+                width,
+                height,
+                data.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+    fn editor(&self, v: &View) {
+        let g = &v.gallery;
+        let range = g.range;
+        self.fill(rect(18, 100, 448, 210), 0x08090c, 0x2a2d34, 10);
+        if let Some(frame) = &g.preview {
+            self.image(
+                rect(58, 102, 368, 206),
+                crate::preview::WIDTH,
+                crate::preview::HEIGHT,
+                frame,
+            );
+        } else {
+            let status = if g.loading {
+                tr("Opening clip…", "Открываю клип…")
+            } else if g.file.is_some() {
+                tr("Preview", "Предпросмотр")
+            } else {
+                tr("No clips in this folder", "В этой папке пока нет клипов")
+            };
+            self.label(rect(25, 185, 434, 40), status, 16, MUTED, 500, DT_CENTER);
+        }
+        let time = crate::editor::time;
+        self.label(
+            rect(19, 314, 178, 38),
+            &format!("{}  /  {}", time(range.head), time(range.duration)),
+            13,
+            MUTED,
+            500,
+            DT_LEFT,
+        );
+        self.label(
+            rect(18, 420, 120, 31),
+            &time(range.start),
+            14,
+            TEXT,
+            600,
+            DT_LEFT,
+        );
+        self.label(
+            rect(134, 420, 216, 31),
+            &tr_format!("Selected   {}", "Выделено   {}", time(range.length())),
+            14,
+            ORANGE,
+            600,
+            DT_CENTER,
+        );
+        self.label(
+            rect(346, 420, 120, 31),
+            &time(range.end),
+            14,
+            TEXT,
+            600,
+            DT_RIGHT,
+        );
+    }
+    fn track(&self, g: &crate::library::Gallery, r: RECT, focus: bool) {
+        self.fill(r, BG, if focus { MUTED } else { BG }, 6);
+        self.fill(rect(12, 10, 424, 44), CARD, CARD, 0);
+        if g.media.is_none() {
+            return;
+        }
+        let range = g.range;
+        let left = range.x(range.start);
+        let right = range.x(range.end);
+        let pos = range.x(range.head);
+        for (i, tile) in g.tiles.iter().enumerate() {
+            let x = 12 + i as i32 * 53;
+            let area = rect(x, 10, 53, 44);
+            if let Some(data) = tile {
+                self.image(area, 64, 36, data);
+                if x < left || x + 53 > right {
+                    let mut dim = [0u8; 64 * 36 * 4];
+                    for (dst, src) in dim.iter_mut().zip(data.iter()) {
+                        *dst = *src / 4;
+                    }
+                    unsafe {
+                        let prev = SaveDC(self.0);
+                        ExcludeClipRect(self.0, px(left), 0, px(right), r.bottom);
+                        self.image(area, 64, 36, &dim);
+                        RestoreDC(self.0, prev);
+                    }
+                }
+            }
+            if i > 0 {
+                self.fill(rect(x, 10, 1, 44), BG, BG, 0);
+            }
+        }
+        let span = (right - left).max(1);
+        self.fill(rect(left, 7, span, 3), ORANGE, ORANGE, 0);
+        self.fill(rect(left, 54, span, 3), ORANGE, ORANGE, 0);
+        for (x, handle) in [
+            (left - 10, crate::editor::Handle::In),
+            (right, crate::editor::Handle::Out),
+        ] {
+            let color = if range.drag == Some(handle) {
+                TEXT
+            } else {
+                ORANGE
+            };
+            self.fill(rect(x, 7, 10, 50), color, color, 3);
+            self.fill(rect(x + 4, 23, 2, 18), BG, BG, 1);
+        }
+        self.fill(rect(pos - 1, 4, 2, 56), TEXT, TEXT, 0);
+        self.fill(rect(pos - 4, 2, 8, 6), TEXT, TEXT, 2);
+    }
     fn main(&self, v: &View) {
         self.fill(rect(0, 0, WIDTH, HEIGHT), BG, 0x353841, 0);
         unsafe {
@@ -216,6 +369,10 @@ impl Canvas {
         self.label(rect(57, 9, 130, 36), "Rust Replay", 20, TEXT, 650, DT_LEFT);
         let s = v.s;
         self.label(rect(20, 546, 444, 34), &v.notice, 13, MUTED, 400, DT_LEFT);
+        if v.page == 4 {
+            self.editor(v);
+            return;
+        }
         self.fill(rect(18, 486, 448, 1), 0x31343c, 0x31343c, 0);
         if v.page != 0 {
             for i in 0..10 {
@@ -227,47 +384,6 @@ impl Canvas {
                     500,
                     DT_LEFT,
                 );
-            }
-            if v.page == 4 {
-                self.fill(rect(18, 105, 448, 158), CARD, CARD, 10);
-                if let Some(data) = &v.gallery.preview {
-                    let mut info = BITMAPINFO::default();
-                    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-                    info.bmiHeader.biWidth = 336;
-                    info.bmiHeader.biHeight = -188;
-                    info.bmiHeader.biPlanes = 1;
-                    info.bmiHeader.biBitCount = 32;
-                    unsafe {
-                        StretchDIBits(
-                            self.0,
-                            px(110),
-                            px(110),
-                            px(264),
-                            px(148),
-                            0,
-                            0,
-                            336,
-                            188,
-                            data.as_ptr().cast(),
-                            &info,
-                            DIB_RGB_COLORS,
-                            SRCCOPY,
-                        );
-                    }
-                } else {
-                    self.label(
-                        rect(20, 165, 444, 40),
-                        if v.gallery.file.is_none() {
-                            tr("No clips yet", "Пока нет клипов")
-                        } else {
-                            tr("Preview", "Предпросмотр")
-                        },
-                        16,
-                        MUTED,
-                        500,
-                        DT_CENTER,
-                    );
-                }
             }
             return;
         }
@@ -437,6 +553,10 @@ impl Canvas {
     fn button(&self, b: &DRAWITEMSTRUCT, v: &View) {
         let id = b.CtlID as usize;
         let r = b.rcItem;
+        if v.page == 4 && id == TRACK {
+            self.track(&v.gallery, r, b.itemState & ODS_FOCUS != 0);
+            return;
+        }
         let hover = HOVER.get() == id;
         let pressed = b.itemState & ODS_SELECTED != 0;
         let disabled = b.itemState & ODS_DISABLED != 0;
@@ -456,7 +576,9 @@ impl Canvas {
             CURSOR => v.s.cursor,
             _ => false,
         };
-        let primary = (id == TOGGLE && !v.active) || (id == SAVE && v.active);
+        let primary = (v.page == 4 && id == ROW + 8)
+            || (id == TOGGLE && !v.active)
+            || (id == SAVE && v.active);
         let (mut bg, mut fg, mut border) = if primary && !disabled {
             (ORANGE, 0x1b100d, ORANGE)
         } else if matches!(id, UPDATE | LANGUAGE | FOLDER | HIDE) {
@@ -469,6 +591,8 @@ impl Canvas {
                 },
                 BG,
             )
+        } else if v.page == 4 && id == ROW + 6 && !disabled {
+            (0x291e21, 0xffada2, 0x71403b)
         } else if selected {
             (0x34221e, 0xff9a73, 0x79402b)
         } else {
@@ -618,12 +742,24 @@ fn caption(id: usize, v: &View) -> String {
     }
 }
 fn button_rect(id: usize) -> RECT {
+    if (ROW..=LAST).contains(&id) && VIEW.with_borrow(|v| v.page == 4) {
+        return match id - ROW {
+            0 => rect(95, 58, 294, 34),
+            1 => rect(18, 58, 71, 34),
+            2 => rect(198, 316, 183, 34),
+            3 => rect(395, 58, 71, 34),
+            4 => rect(387, 316, 79, 34),
+            5 => rect(18, 505, 218, 33),
+            6 => rect(244, 458, 222, 39),
+            7 => rect(18, 355, 448, 64),
+            8 => rect(18, 458, 218, 39),
+            9 => rect(244, 505, 222, 33),
+            _ => unreachable!(),
+        };
+    }
     let row = |i: usize, y| rect(114 + i as i32 * 89, y, 85, 31);
     match id {
         100..=104 => rect(18 + (id - NAV) as i32 * 91, 585, 84, 33),
-        111..=113 if VIEW.with_borrow(|v| v.page == 4) => {
-            rect(18 + (id - 111) as i32 * 152, 270, 144, 34)
-        }
         ROW..=LAST => rect(214, 62 + (id - ROW) as i32 * 42, 252, 34),
         TOGGLE => rect(18, 501, 204, 39),
         SAVE => rect(231, 501, 235, 39),
@@ -661,6 +797,50 @@ unsafe extern "system" fn button_proc(
     _: usize,
 ) -> isize {
     unsafe {
+        if id == TRACK && VIEW.with_borrow(|v| v.page == 4) {
+            match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE | WM_LBUTTONUP => {
+                    let down = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
+                    if down {
+                        SetFocus(hwnd);
+                        SetCapture(hwnd);
+                    }
+                    if down || GetCapture() == hwnd {
+                        let x = (lp as i16 as i32 * 96 + DPI.get() / 2) / DPI.get();
+                        PostMessageW(
+                            GetParent(hwnd),
+                            SCRUB,
+                            if down { WM_LBUTTONDOWN } else { msg } as usize,
+                            x as isize,
+                        );
+                        if msg == WM_LBUTTONUP {
+                            ReleaseCapture();
+                        }
+                    }
+                    return 0;
+                }
+                WM_CAPTURECHANGED => {
+                    PostMessageW(GetParent(hwnd), SCRUB, WM_CAPTURECHANGED as usize, 0);
+                    return 0;
+                }
+                WM_SETCURSOR => {
+                    let mut pt = POINT::default();
+                    GetCursorPos(&mut pt);
+                    ScreenToClient(hwnd, &mut pt);
+                    let handle = VIEW.with_borrow(|v| v.gallery.range.hit(pt.x * 96 / DPI.get()));
+                    SetCursor(LoadCursorW(
+                        null_mut(),
+                        if handle == crate::editor::Handle::Head {
+                            IDC_HAND
+                        } else {
+                            IDC_SIZEWE
+                        },
+                    ));
+                    return 1;
+                }
+                _ => {}
+            }
+        }
         if msg == WM_MOUSEMOVE && HOVER.get() != id {
             HOVER.set(id);
             let mut track = TRACKMOUSEEVENT {
@@ -850,13 +1030,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
-                VIEW.with_borrow(|v| Canvas(dc).main(v));
+                VIEW.with_borrow(|v| {
+                    if v.page == 4 {
+                        buffered(dc, &ps.rcPaint, |canvas| canvas.main(v))
+                    } else {
+                        Canvas(dc).main(v)
+                    }
+                });
                 EndPaint(hwnd, &ps);
             }
             WM_ERASEBKGND => return 1,
             WM_DRAWITEM => {
                 let b = &*(lp as *const DRAWITEMSTRUCT);
-                VIEW.with_borrow(|v| Canvas(b.hDC).button(b, v));
+                VIEW.with_borrow(|v| {
+                    if v.page == 4 && b.CtlID as usize == TRACK {
+                        buffered(b.hDC, &b.rcItem, |canvas| canvas.button(b, v))
+                    } else {
+                        Canvas(b.hDC).button(b, v)
+                    }
+                });
                 return 1;
             }
             WM_COMMAND | WM_HOTKEY => {
@@ -891,6 +1083,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             WM_ACTIVATEAPP if wp == 0 && !VIEW.with_borrow(|v| v.picking) => {
                 if IsWindowVisible(hwnd) != 0 {
                     ShowWindow(hwnd, SW_HIDE);
+                    PostMessageW(hwnd, PAUSE_PREVIEW, 0, 0);
                     PREVIOUS.set(null_mut());
                 }
             }
@@ -902,6 +1095,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                 _ => {}
             },
             WM_DESTROY => {
+                BufferedPaintUnInit();
                 tray(hwnd, NIM_DELETE, None);
                 PostQuitMessage(0);
             }
@@ -1119,6 +1313,7 @@ impl Window {
                     "Не удалось создать окно"
                 )
             );
+            BufferedPaintInit();
             if !cfg!(debug_assertions) || std::env::var_os("RUST_REPLAY_UI_TEST").is_none() {
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             }
@@ -1236,6 +1431,22 @@ impl Window {
         unsafe { IsWindowVisible(self.0) != 0 && IsIconic(self.0) == 0 }
     }
     pub fn render(&self, v: &View, stats_only: bool) {
+        if stats_only && v.page == 4 {
+            let range_changed = VIEW.with_borrow_mut(|current| {
+                let changed = current.gallery.range.start != v.gallery.range.start
+                    || current.gallery.range.end != v.gallery.range.end;
+                current.gallery = v.gallery.clone();
+                changed
+            });
+            unsafe {
+                InvalidateRect(self.0, &rect(18, 100, 448, 252), 0);
+                InvalidateRect(GetDlgItem(self.0, TRACK as i32), null(), 0);
+                if range_changed {
+                    InvalidateRect(self.0, &rect(18, 420, 448, 31), 0);
+                }
+            }
+            return;
+        }
         let old = VIEW.replace(v.clone());
         unsafe {
             if stats_only {
@@ -1250,19 +1461,15 @@ impl Window {
                 for id in BUTTONS {
                     let child = GetDlgItem(self.0, id as i32);
                     let visible = match id {
-                        100..=104 | HIDE | UPDATE | LANGUAGE | TOGGLE | SAVE => true,
-                        ROW..=LAST => {
-                            v.page != 0
-                                && !(v.page == 4
-                                    && ((114..=115).contains(&id)
-                                        || (111..=113).contains(&id) && v.gallery.file.is_none()))
-                        }
+                        100..=104 | HIDE | UPDATE | LANGUAGE => true,
+                        TOGGLE | SAVE => v.page != 4,
+                        ROW..=LAST => v.page != 0,
                         _ => v.page == 0,
                     };
                     if (GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE != 0) != visible {
                         ShowWindow(child, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
                     }
-                    if old.page != v.page && (111..=113).contains(&id) {
+                    if old.page != v.page && (ROW..=LAST).contains(&id) {
                         let r = button_rect(id);
                         MoveWindow(child, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
                     }
@@ -1282,6 +1489,9 @@ impl Window {
                     };
                     EnableWindow(child, enabled.into());
                     let label = caption(id, v);
+                    if id == TRACK && v.page == 4 {
+                        InvalidateRect(child, null(), 0);
+                    }
                     if old.page == v.page
                         && old.s == v.s
                         && label == caption(id, &old)

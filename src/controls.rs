@@ -6,6 +6,13 @@ pub const RESET: usize = 120;
 pub const RESUME: usize = 121;
 const HEIGHTS: [u32; 5] = [0, 720, 1080, 1440, 2160];
 
+pub fn trim_hint() -> String {
+    tr(
+        "Drag edges to trim · Click to seek · Space to play",
+        "Тяните края для обрезки · Клик для перемотки · Пробел для пуска",
+    )
+    .into()
+}
 pub fn page(i: usize) -> &'static str {
     [
         tr("Replay", "Повтор"),
@@ -53,18 +60,7 @@ pub fn label(page: usize, i: usize) -> &'static str {
             tr("Panel and toast", "Панель и уведомления"),
             tr("Save sound", "Сигнал сохранения"),
         ][i],
-        4 => [
-            tr("Clip", "Клип"),
-            "",
-            "",
-            "",
-            "",
-            "",
-            tr("Start · sec", "Начало · с"),
-            tr("End · sec", "Конец · с"),
-            tr("Trim without encoding", "Без перекодирования"),
-            tr("Library limit · GB", "Лимит папки · ГБ"),
-        ][i],
+        4 => "",
         _ => "",
     }
 }
@@ -163,27 +159,28 @@ pub fn value(v: &View, i: usize) -> String {
             .map(apps::name)
             .unwrap_or_else(|| tr("Choose clip  ▾", "Выбрать клип  ▾").into()),
         (4, 1) => tr("Previous", "Назад").into(),
-        (4, 2) => tr_format!(
-            "Play · {} / {}",
-            "Смотреть · {} / {}",
-            v.gallery.index + 1,
-            v.gallery.items.len()
-        ),
-        (4, 3) => tr("Next", "Далее").into(),
-        (4, 6) => v.gallery.start.to_string(),
-        (4, 7) => {
-            if v.gallery.end == 0 {
-                tr("To end", "До конца").into()
-            } else {
-                v.gallery.end.to_string()
-            }
+        (4, 2) => if v.gallery.playing {
+            tr("Pause", "Пауза")
+        } else {
+            tr("Play selection", "Смотреть фрагмент")
         }
+        .into(),
+        (4, 3) => tr("Next", "Далее").into(),
+        (4, 4) => tr("Reset", "Сброс").into(),
+        (4, 5) => tr("Open in player", "Открыть в плеере").into(),
+        (4, 6) => tr("Replace original…", "Заменить оригинал…").into(),
+        (4, 7) => tr_format!(
+            "Trim range {} – {}",
+            "Границы {} – {}",
+            editor::time(v.gallery.range.start),
+            editor::time(v.gallery.range.end)
+        ),
         (4, 8) => tr("Save a copy", "Сохранить копию").into(),
         (4, 9) => {
             if o.quota == 0 {
-                tr("Unlimited", "Без лимита").into()
+                tr("Limit · Off", "Лимит · Нет").into()
             } else {
-                o.quota.to_string()
+                tr_format!("Limit · {} GB", "Лимит · {} ГБ", o.quota)
             }
         }
         _ => String::new(),
@@ -204,7 +201,10 @@ pub fn enabled(v: &View, i: usize) -> bool {
     match (v.page, i) {
         (3, 6) => !v.active,
         (3, _) => true,
+        (4, _) if v.saving => false,
         (4, 9) => !v.active,
+        (4, 4 | 6 | 8) => v.gallery.range.changed(),
+        (4, 2 | 7) => v.gallery.media.is_some(),
         (4, 1) => v.gallery.index > 0,
         (4, 3) => v.gallery.index + 1 < v.gallery.items.len(),
         (4, 0) => v.folder.is_some() && !v.saving,
@@ -220,6 +220,11 @@ impl App {
         self.view.entry = None;
         self.view.binding = None;
         if id < ROW {
+            self.pause_preview();
+            if id - NAV != 4 {
+                self.viewer = None;
+                self.view.gallery = Default::default();
+            }
             self.view.page = id - NAV;
             self.view.notice = match self.view.page {
                 1 => tr(
@@ -237,11 +242,7 @@ impl App {
                     "Нажмите для смены · Backspace сбросит · Esc отменит",
                 )
                 .into(),
-                4 => tr(
-                    "Start snaps to a keyframe · 0 means no limit",
-                    "Начало с ключевого кадра · 0 снимает лимит",
-                )
-                .into(),
+                4 => trim_hint(),
                 _ => self.hint(),
             };
             if self.view.page == 4 {
@@ -275,13 +276,13 @@ impl App {
                 }
             }
             (1, 2) => s.adaptive = !s.adaptive,
-            (1, 3 | 4) | (2, 1 | 3 | 5) | (4, 6 | 7 | 9) => {
+            (1, 3 | 4) | (2, 1 | 3 | 5) | (4, 9) => {
                 self.view.entry = Some((i, String::new()));
                 self.view.notice = match (self.view.page, i) {
                     (1, 3) => "1 – 240 FPS",
                     (1, 4) => "1 – 150 Mbps",
                     (2, _) => "0 – 200 %",
-                    _ => "0 – 999999",
+                    _ => tr("GB · 0 for no limit", "ГБ · 0 без лимита"),
                 }
                 .to_string()
                     + "    ·    Enter / Esc";
@@ -393,12 +394,24 @@ impl App {
                 return Ok(());
             }
             (4, 2) => {
+                self.play_selection();
+                return Ok(());
+            }
+            (4, 4) => {
+                self.pause_preview();
+                let g = &mut self.view.gallery;
+                g.range = editor::Range::full(g.range.duration);
+                self.show_frame(0);
+                return Ok(());
+            }
+            (4, 5) => {
+                self.pause_preview();
                 if let Some(path) = &self.view.gallery.file {
                     self.window.play(path)?;
                 }
                 return Ok(());
             }
-            (4, 8) => return self.trim(),
+            (4, 6 | 8) => return self.trim(i == 6),
             _ => return Ok(()),
         }
         if self.view.page == 1
@@ -454,19 +467,18 @@ impl App {
                         (1, 4) if (1..=150).contains(&n) => self.view.s.mbps = n,
                         (2, _) if n <= 200 => self.view.s.levels[*i / 2] = n as u16,
                         (4, 9) => self.view.options.quota = n as u64,
-                        (4, 6) => self.view.gallery.start = n,
-                        (4, 7) => self.view.gallery.end = n,
                         _ => {
                             digits.clear();
                             return Ok(());
                         }
                     }
-                    if self.view.page == 4 && *i == 6 {
-                        self.view.gallery.preview = None;
-                        self.preview();
-                    }
+
                     self.view.entry = None;
-                    self.view.notice = self.hint();
+                    self.view.notice = if self.view.page == 4 {
+                        trim_hint()
+                    } else {
+                        self.hint()
+                    };
                     self.store()?;
                 }
                 _ => {}

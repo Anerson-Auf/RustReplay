@@ -648,7 +648,10 @@ mod tests {
                 });
                 let _name = saved.recv_timeout(Duration::from_secs(5))??;
                 let path = library::clips(dir.path())?.remove(0);
-                assert_eq!(library::preview(&path, 0)?.len(), 336 * 188 * 4);
+                assert_eq!(
+                    crate::preview::still(&path, 0)?.len(),
+                    (crate::preview::WIDTH * crate::preview::HEIGHT * 4) as usize
+                );
             }
             capture.stop();
             let name = rx.recv_timeout(Duration::from_secs(4))??;
@@ -656,9 +659,23 @@ mod tests {
             assert!(stats.0 > 2.5);
             if continuous {
                 let path = library::clips(dir.path())?.remove(0);
-                assert_eq!(library::preview(&path, 0)?.len(), 336 * 188 * 4);
-                let trimmed = library::trim(&path, 1, 2, 1)?;
-                assert!(dir.path().join(trimmed).is_file() && path.is_file());
+                assert_eq!(
+                    crate::preview::still(&path, 0)?.len(),
+                    (crate::preview::WIDTH * crate::preview::HEIGHT * 4) as usize
+                );
+                let media = crate::editor::probe(&path)?;
+                let trimmed = crate::editor::trim(
+                    &path,
+                    media,
+                    crate::editor::Range {
+                        start: 1000,
+                        end: 2000,
+                        ..crate::editor::Range::full(media.duration)
+                    },
+                    1,
+                    false,
+                )?;
+                assert!(trimmed.path.is_file() && path.is_file());
                 assert_eq!(library::clips(dir.path())?.len(), 2);
             }
         }

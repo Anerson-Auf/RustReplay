@@ -226,12 +226,26 @@ fn interrupted_recording_preserves_complete_fragments_and_trim_source() -> Resul
     let original = fs::read(&file)?;
     assert!(data.starts_with(&original) && original.len() < data.len() - 10);
     assert_eq!(probe(&file)?.as_array().unwrap().len(), 5);
-    assert!(library::trim(&file, 3, 2, 0).is_err());
-    let copy = library::trim(&file, 1, 3, 0)?;
-    let tracks = probe(&dir.path().join(copy))?;
+    let media = crate::editor::probe(&file)?;
+    let cut = |start, end| {
+        crate::editor::trim(
+            &file,
+            media,
+            crate::editor::Range {
+                start,
+                end,
+                ..crate::editor::Range::full(media.duration)
+            },
+            0,
+            false,
+        )
+    };
+    assert!(cut(3000, 2000).is_err());
+    let copy = cut(1000, 3000)?;
+    let tracks = probe(&copy.path)?;
     assert_eq!(tracks.as_array().unwrap().len(), 5);
     assert_eq!(fs::read(&file)?, original);
-    assert!(library::trim(&file, 20, 0, 0).is_err());
+    assert!(cut(20_000, media.duration).is_err());
     assert_eq!(fs::read_dir(dir.path())?.count(), 2);
     Ok(())
 }
