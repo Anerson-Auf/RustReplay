@@ -1,14 +1,14 @@
 use crate::{
     audio::Audio,
     buffer::{Buffer, Clip, PACKET},
-    config::{self, Settings},
+    config::{self, Encoder, Settings},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::{BufRead, BufReader, Read},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
         mpsc::{self, Sender},
@@ -17,19 +17,57 @@ use std::{
 };
 use windows_sys::Win32::System::{SystemInformation::GetLocalTime, Threading::CREATE_NO_WINDOW};
 
+type Ring = Arc<Mutex<Buffer>>;
 pub struct Session {
-    pub buffer: Arc<Mutex<Buffer>>,
+    rings: Vec<std::sync::Weak<Mutex<Buffer>>>,
     stop: Sender<Result<()>>,
-    worker: Option<thread::JoinHandle<()>>,
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
+impl Session {
+    pub fn stop(&self) {
         let _ = self.stop.send(Ok(()));
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
+    pub fn stats(&self) -> Option<(f32, usize)> {
+        let mut stats = (f32::MAX, 0);
+        for ring in &self.rings {
+            let (time, len) = ring.upgrade()?.try_lock().ok()?.stats();
+            stats = (stats.0.min(time), stats.1 + len);
+        }
+        Some(stats)
+    }
+    pub fn save(&self, dir: PathBuf, done: impl FnOnce(Result<String>) + Send + 'static) {
+        let rings: Option<Vec<_>> = self.rings.iter().map(|r| r.upgrade()).collect();
+        thread::spawn(move || {
+            done(
+                rings
+                    .context("Захват уже завершён")
+                    .and_then(|r| save_batch(&r, &dir)),
+            )
+        });
+    }
+}
+
+fn save_batch(rings: &[Ring], dir: &Path) -> Result<String> {
+    let name = timestamp();
+    let clips: Vec<Clip> = rings
+        .iter()
+        .map(|r| r.lock().unwrap().snapshot())
+        .collect::<Result<_>>()?;
+    config::check_space(dir, clips.iter().map(Clip::bytes).sum())?;
+    if clips.len() == 1 {
+        save(clips.into_iter().next().unwrap(), dir, &name)?;
+        return Ok(format!("{name}.mp4"));
+    }
+    for (i, clip) in clips.into_iter().enumerate() {
+        save(clip, dir, &format!("{name} - {}", i + 1)).with_context(|| {
+            if i == 0 {
+                "Не удалось сохранить первый экран"
+            } else {
+                "Первый клип сохранён. Второй сохранить не удалось"
+            }
+        })?;
+    }
+    Ok(format!("2 клипа · {name}"))
 }
 
 fn ffmpeg() -> Result<Command> {
@@ -49,7 +87,7 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
         "-map",
         "[v]",
     ]);
-    if s.sound {
+    if s.audio() {
         cmd.args([
             "-map",
             "0:a",
@@ -65,15 +103,34 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
             "1",
         ]);
     }
+    if s.encoder == Encoder::Amd {
+        cmd.args([
+            "-c:v",
+            "h264_amf",
+            "-usage",
+            "lowlatency",
+            "-quality",
+            "speed",
+            "-rc",
+            "vbr_peak",
+        ]);
+    } else {
+        cmd.args([
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p2",
+            "-tune",
+            "ll",
+            "-rc",
+            "vbr",
+            "-rc-lookahead",
+            "0",
+            "-zerolatency",
+            "1",
+        ]);
+    }
     cmd.args([
-        "-c:v",
-        "h264_nvenc",
-        "-preset",
-        "p2",
-        "-tune",
-        "ll",
-        "-rc",
-        "vbr",
         "-b:v",
         &rate,
         "-maxrate",
@@ -84,10 +141,6 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
         "0",
         "-g",
         &s.fps.to_string(),
-        "-rc-lookahead",
-        "0",
-        "-zerolatency",
-        "1",
         "-fps_mode",
         "cfr",
         "-r",
@@ -123,76 +176,158 @@ fn ingest(mut input: impl Read, ring: &Mutex<Buffer>) -> Result<()> {
     Ok(())
 }
 
-pub fn start(s: Settings, failed: impl FnOnce(String) + Send + 'static) -> Result<Session> {
-    let mut cmd = ffmpeg()?;
-    let (stop, rx) = mpsc::channel();
-    let audio =
-        if s.sound {
-            cmd.stdin(Stdio::piped());
-            Some(Audio::prepare(&mut cmd, stop.clone()).context(
-                "Выключите системный звук в настройках захвата или проверьте устройство",
-            )?)
-        } else {
-            cmd.stdin(Stdio::null());
-            None
-        };
-    let source = format!(
-        "ddagrab=output_idx={}:framerate={}:draw_mouse={}",
-        s.output,
+struct Process {
+    child: Child,
+    reader: Option<thread::JoinHandle<()>>,
+    errors: Option<thread::JoinHandle<Option<String>>>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(errors) = self.errors.take() {
+            let _ = errors.join();
+        }
+    }
+}
+
+fn source(output: u32, s: Settings) -> String {
+    let mut filter = format!(
+        "ddagrab=output_idx={output}:framerate={}:draw_mouse={}",
         s.fps,
         u8::from(s.cursor)
     );
-    encode(&mut cmd, s, &source);
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    if let Some(audio) = audio {
-        audio.feed(child.stdin.take().unwrap())
+    if s.encoder == Encoder::Amd {
+        // FFmpeg 7 AMF does not accept the BGRA surface produced by ddagrab.
+        filter.push_str(",hwdownload,format=bgra,format=nv12");
     }
+    filter
+}
+
+fn start_process(
+    output: u32,
+    s: Settings,
+    ring: Ring,
+    signal: Sender<Result<()>>,
+) -> Result<Process> {
+    let mut cmd = ffmpeg()?;
+    if s.audio() {
+        cmd.stdin(Stdio::piped());
+        Audio::configure(&mut cmd);
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    encode(&mut cmd, s, &source(output, s));
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let buffer = Arc::new(Mutex::new(Buffer::new(s.seconds)));
-    let ring = buffer.clone();
-    let signal = stop.clone();
-    thread::spawn(move || {
+    let errors = thread::spawn(move || {
+        let mut lines = BufReader::new(stderr).lines().map_while(Result::ok);
+        let first = lines.next();
+        for _ in lines {}
+        first
+    });
+    let reader = thread::spawn(move || {
         let result = ingest(stdout, &ring)
-            .and_then(|_| bail!("Захват прерван. Проверьте экран и драйвер NVIDIA"));
-        let _ = signal.send(result);
+            .and_then(|_| bail!("Захват прерван. Проверьте драйвер и кодировщик"));
+        let _ = signal
+            .send(result.with_context(|| format!("Экран {} · {}", output + 1, s.encoder.label())));
     });
-    let worker = thread::spawn(move || {
-        let errors = thread::spawn(move || {
-            let mut first = None;
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if first.is_none() {
-                    first = Some(line);
-                }
-            }
-            first
-        });
-        let result = rx.recv();
-        let _ = child.kill();
-        let _ = child.wait();
-        let error = errors.join().ok().flatten();
-        if let Ok(Err(reason)) = result {
-            failed(match error {
-                Some(text) => format!("{reason}\n{text}"),
-                None => reason.to_string(),
-            });
-        }
-    });
-    Ok(Session {
-        buffer,
-        stop,
-        worker: Some(worker),
+    Ok(Process {
+        child,
+        reader: Some(reader),
+        errors: Some(errors),
     })
 }
 
-pub fn save(clip: Clip, dir: &Path) -> Result<PathBuf> {
+fn run(
+    s: Settings,
+    dir: &Path,
+    rings: Vec<Ring>,
+    signal: Sender<Result<()>>,
+    rx: mpsc::Receiver<Result<()>>,
+) -> Result<()> {
+    config::check_space(dir, s.disk_bytes())?;
+    if s.disk {
+        tempfile::tempfile_in(dir).context("Не удалось создать буфер в выбранной папке")?;
+    }
+    let audio = s
+        .audio()
+        .then(|| Audio::prepare(s, signal.clone()))
+        .transpose()?;
+    let mut processes = Vec::new();
+    for (output, ring) in s.screens().into_iter().zip(rings) {
+        if let Ok(result) = rx.try_recv() {
+            return result;
+        }
+        processes.push(start_process(output, s, ring, signal.clone())?);
+    }
+    let mixer = audio.map(|audio| {
+        audio.feed(
+            processes
+                .iter_mut()
+                .map(|p| p.child.stdin.take().unwrap())
+                .collect(),
+            signal,
+        )
+    });
+    let result = rx.recv()?;
+    for p in &mut processes {
+        let _ = p.child.kill();
+    }
+    let mut reason = None;
+    for p in &mut processes {
+        if let Some(errors) = p.errors.take() {
+            let detail = errors.join().ok().flatten();
+            reason = reason.or(detail);
+        }
+    }
+    drop(processes);
+    if let Some(mixer) = mixer {
+        let _ = mixer.join();
+    }
+    if let (Err(error), Some(reason)) = (&result, reason) {
+        bail!("{error:#}\n{reason}")
+    }
+    result
+}
+
+pub fn start(s: Settings, dir: PathBuf, done: impl FnOnce(Result<()>) + Send + 'static) -> Session {
+    let (stop, rx) = mpsc::channel();
+    let rings: Vec<_> = s
+        .screens()
+        .iter()
+        .map(|_| {
+            Arc::new(Mutex::new(Buffer::new(
+                s.seconds,
+                s.stream_limit(),
+                s.disk.then(|| dir.clone()),
+            )))
+        })
+        .collect();
+    let session = Session {
+        rings: rings.iter().map(Arc::downgrade).collect(),
+        stop: stop.clone(),
+    };
+    thread::spawn(move || done(run(s, &dir, rings, stop, rx)));
+    session
+}
+
+fn timestamp() -> String {
     let mut t = Default::default();
     unsafe { GetLocalTime(&mut t) };
-    let name = format!(
-        "Replay {:04}-{:02}-{:02} {:02}-{:02}-{:02}.{:03}.mp4",
+    format!(
+        "Replay {:04}-{:02}-{:02} {:02}-{:02}-{:02}.{:03}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
-    );
-    let path = dir.join(name);
+    )
+}
+
+fn save(clip: Clip, dir: &Path, name: &str) -> Result<PathBuf> {
+    let path = dir.join(format!("{name}.mp4"));
     let tmp = tempfile::Builder::new().suffix(".part").tempfile_in(dir)?;
     let mut child = ffmpeg()?
         .args([
@@ -237,6 +372,22 @@ pub fn save(clip: Clip, dir: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
     #[test]
+    fn amd_uses_its_own_encoder_and_nv12() {
+        let s = Settings {
+            encoder: Encoder::Amd,
+            fps: 240,
+            both: true,
+            ..Default::default()
+        };
+        let mut cmd = Command::new("ffmpeg");
+        encode(&mut cmd, s, &source(s.screens()[1], s));
+        let args = format!("{cmd:?}");
+        assert!(args.contains("output_idx=1:framerate=240"));
+        assert!(
+            args.contains("h264_amf") && args.contains("format=nv12") && !args.contains("nvenc")
+        );
+    }
+    #[test]
     #[ignore = "requires FFmpeg and NVIDIA NVENC"]
     fn nvenc_round_trip() -> Result<()> {
         for sound in [true, false] {
@@ -256,12 +407,12 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            let ring = Mutex::new(Buffer::new(2));
+            let ring = Mutex::new(Buffer::new(2, 32_000_000, None));
             ingest(&out.stdout[..], &ring)?;
             let ring = ring.into_inner().unwrap();
             assert!((2.6..2.8).contains(&ring.stats().0));
             let dir = tempfile::tempdir()?;
-            let path = save(ring.snapshot()?, dir.path())?;
+            let path = save(ring.snapshot()?, dir.path(), "roundtrip")?;
             let probe = Command::new(config::executable("ffprobe.exe")?)
                 .args([
                     "-v",

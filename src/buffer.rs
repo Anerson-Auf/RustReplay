@@ -1,11 +1,53 @@
 use anyhow::{Result, ensure};
-use std::{collections::VecDeque, io::Write, sync::Arc};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{Seek, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 
 pub const PACKET: usize = 188;
 const CLOCK: u64 = 90_000;
 const MASK: u64 = (1 << 33) - 1;
-const LIMIT: usize = 256 * 1024 * 1024;
-type Block = Arc<Vec<u8>>;
+#[derive(Clone)]
+enum Block {
+    Memory(Arc<Vec<u8>>),
+    Disk(Arc<File>, usize),
+}
+
+impl Block {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(data) => data.len(),
+            Self::Disk(_, len) => *len,
+        }
+    }
+    fn open(&mut self) -> &mut Vec<u8> {
+        let Self::Memory(bytes) = self else {
+            unreachable!("open group is always in memory")
+        };
+        Arc::get_mut(bytes).expect("only completed groups are shared")
+    }
+    fn seal(&mut self, dir: &Option<PathBuf>, spare: &mut Option<File>) -> Result<()> {
+        let data = self.open();
+        if let Some(dir) = dir {
+            let mut file = match spare.take() {
+                Some(mut file) => {
+                    file.rewind()?;
+                    file
+                }
+                None => tempfile::tempfile_in(dir)?,
+            };
+            file.write_all(data)?;
+            file.set_len(data.len() as u64)?;
+            *self = Self::Disk(Arc::new(file), data.len());
+        } else {
+            data.shrink_to_fit();
+        }
+        Ok(())
+    }
+}
 
 struct Group {
     pts: u64,
@@ -15,16 +57,29 @@ struct Group {
 pub struct Clip(Vec<Block>);
 
 impl Clip {
+    pub fn bytes(&self) -> u64 {
+        self.0.iter().map(|b| b.len() as u64).sum()
+    }
     pub fn write(&self, out: &mut impl Write) -> std::io::Result<()> {
         for block in &self.0 {
-            out.write_all(block)?;
+            match block {
+                Block::Memory(bytes) => out.write_all(bytes)?,
+                Block::Disk(file, _) => {
+                    let mut reader = &**file;
+                    reader.rewind()?;
+                    std::io::copy(&mut reader, out)?;
+                }
+            }
         }
         Ok(())
     }
 }
 
 pub struct Buffer {
+    dir: Option<PathBuf>,
+    spare: Option<File>,
     window: u64,
+    limit: usize,
     groups: VecDeque<Group>,
     bytes: usize,
     tables: [[u8; PACKET]; 2],
@@ -57,9 +112,12 @@ fn video_pts(packet: &[u8]) -> Result<u64> {
 }
 
 impl Buffer {
-    pub fn new(seconds: u32) -> Self {
+    pub fn new(seconds: u32, limit: usize, dir: Option<PathBuf>) -> Self {
         Self {
+            dir,
+            spare: None,
             window: u64::from(seconds) * CLOCK,
+            limit,
             groups: VecDeque::new(),
             bytes: 0,
             tables: [[0; PACKET]; 2],
@@ -83,11 +141,11 @@ impl Buffer {
                 self.complete = self.groups.back().map_or(0, |g| g.data.len());
                 if p[3] & 0x20 != 0 && p[4] > 0 && p[5] & 0x40 != 0 {
                     if let Some(last) = self.groups.back_mut() {
-                        Arc::get_mut(&mut last.data).unwrap().shrink_to_fit();
+                        last.data.seal(&self.dir, &mut self.spare)?;
                     }
                     self.groups.push_back(Group {
                         pts,
-                        data: Arc::default(),
+                        data: Block::Memory(Arc::default()),
                     });
                     self.complete = 0;
                 }
@@ -100,9 +158,9 @@ impl Buffer {
                 }
             }
             if let Some(group) = self.groups.back_mut() {
-                Arc::get_mut(&mut group.data).unwrap().extend_from_slice(p);
+                group.data.open().extend_from_slice(p);
                 self.bytes += PACKET;
-                if self.bytes > LIMIT {
+                while self.bytes > self.limit {
                     ensure!(self.groups.len() > 1, "Ключевые кадры отсутствуют");
                     self.evict();
                 }
@@ -112,7 +170,11 @@ impl Buffer {
     }
 
     fn evict(&mut self) {
-        self.bytes -= self.groups.pop_front().unwrap().data.len();
+        let group = self.groups.pop_front().unwrap();
+        self.bytes -= group.data.len();
+        if let Block::Disk(file, _) = group.data {
+            self.spare = Arc::into_inner(file);
+        }
     }
 
     pub fn stats(&self) -> (f32, usize) {
@@ -129,15 +191,15 @@ impl Buffer {
             "Подождите первый ключевой кадр"
         );
         let mut blocks = Vec::with_capacity(self.groups.len() + 1);
-        blocks.push(Arc::new(self.tables.concat()));
+        blocks.push(Block::Memory(Arc::new(self.tables.concat())));
         // Only the open GOP can still change. End it before the unfinished PES.
         for group in self.groups.iter().take(self.groups.len() - 1) {
             blocks.push(group.data.clone());
         }
-        if self.complete > 0 {
-            blocks.push(Arc::new(
-                self.groups.back().unwrap().data[..self.complete].to_vec(),
-            ));
+        if self.complete > 0
+            && let Block::Memory(open) = &self.groups.back().unwrap().data
+        {
+            blocks.push(Block::Memory(Arc::new(open[..self.complete].to_vec())));
         }
         Ok(Clip(blocks))
     }
@@ -167,7 +229,7 @@ mod tests {
     }
     #[test]
     fn snapshot_survives_eviction_and_pts_wrap() {
-        let mut ring = Buffer::new(2);
+        let mut ring = Buffer::new(2, 1024 * 1024, None);
         for pid in [0, 4096] {
             ring.push(&packet(pid, 0, false)).unwrap();
         }
@@ -189,8 +251,41 @@ mod tests {
     }
 
     #[test]
+    fn ten_minutes_evict_by_timestamp_without_preallocation() {
+        let mut b = Buffer::new(600, 2_000_000_000, None);
+        for i in 0..=700 {
+            b.push(&packet(256, i * CLOCK, true)).unwrap();
+        }
+        assert_eq!(b.stats(), (600., 601 * PACKET));
+    }
+
+    #[test]
+    fn disk_uses_selected_directory_and_pins_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ring = Buffer::new(2, 1_000_000, Some(dir.path().into()));
+        for pid in [0, 4096] {
+            ring.push(&packet(pid, 0, false)).unwrap();
+        }
+        for i in 0..=3 {
+            ring.push(&packet(256, i * CLOCK, true)).unwrap();
+        }
+        let clip = ring.snapshot().unwrap();
+        assert!(dir.path().read_dir().unwrap().count() > 0);
+        for i in 4..=20 {
+            ring.push(&packet(256, i * CLOCK, true)).unwrap();
+        }
+        assert!(dir.path().read_dir().unwrap().count() <= 6);
+        drop(ring);
+        let mut data = vec![];
+        clip.write(&mut data).unwrap();
+        assert_eq!(&data[2 * PACKET..3 * PACKET], &packet(256, CLOCK, true));
+        drop(clip);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
     fn rejects_broken_packets_and_partial_start() {
-        let mut ring = Buffer::new(15);
+        let mut ring = Buffer::new(15, 1024 * 1024, None);
         assert!(ring.push(&[0; PACKET]).is_err());
         assert!(ring.push(&[0x47]).is_err());
         ring.push(&packet(256, 0, false)).unwrap();

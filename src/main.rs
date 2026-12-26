@@ -4,24 +4,30 @@ mod audio;
 mod buffer;
 mod capture;
 mod config;
+mod directory;
 mod update;
 mod window;
 
 use anyhow::Result;
+use config::{Encoder, FPS, LENGTHS, Preferences, RATES};
 use std::{
+    path::PathBuf,
     process::Command,
     ptr::null_mut,
     sync::mpsc::{self, Sender},
     thread,
 };
 use window::*;
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_SYSTEM};
 use windows_sys::{
     Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     core::w,
 };
 
 enum Event {
-    Failed(u64, String),
+    Stopped(Result<()>),
+    Picked(Result<Option<PathBuf>>),
+    Space(PathBuf, Option<u64>),
     Saved(Result<String>),
     Checked(bool, Result<Option<update::Update>>),
     Installed(Result<()>),
@@ -47,7 +53,7 @@ struct App {
     dispatch: Dispatch,
     view: View,
     capture: Option<capture::Session>,
-    generation: u64,
+    exiting: bool,
     offer: Option<update::Update>,
     installing: bool,
     toggle_key: bool,
@@ -61,24 +67,80 @@ impl App {
         thread::spawn(move || d.send(Event::Checked(manual, update::check())));
     }
 
+    fn space(&self) {
+        if let Some(path) = self.view.folder.clone() {
+            let d = self.dispatch.clone();
+            thread::spawn(move || {
+                let free = config::space(&path).ok();
+                d.send(Event::Space(path, free))
+            });
+        }
+    }
+
+    fn store(&self) -> Result<()> {
+        Preferences {
+            settings: self.view.s,
+            directory: self.view.folder.clone(),
+        }
+        .store()
+    }
+    fn pick(&mut self) {
+        if self.view.active || self.view.picking {
+            return;
+        }
+        self.view.picking = true;
+        self.window.render(&self.view, false);
+        let d = self.dispatch.clone();
+        thread::spawn(move || d.send(Event::Picked(directory::choose(d.hwnd))));
+    }
+    fn stop(&mut self) {
+        if let Some(session) = &self.capture {
+            self.view.stopping = true;
+            self.view.notice = "Освобождаю буфер…".into();
+            session.stop();
+        }
+    }
     fn action(&mut self, id: usize) -> Result<()> {
         match id {
             EXIT => {
+                if self.view.picking {
+                    return Ok(());
+                }
                 if self.view.saving || self.installing {
                     self.window.show();
                     self.view.notice = "Дождитесь завершения операции".into();
+                } else if self.capture.is_some() {
+                    self.exiting = true;
+                    self.stop();
+                    self.window.hide();
                 } else {
-                    self.capture.take();
                     unsafe {
                         DestroyWindow(self.window.0);
                     }
                 }
             }
-            SHOW => self.window.show(),
+            SHOW | PANEL if !self.view.picking => {
+                if id == PANEL && self.window.visible() {
+                    self.window.hide();
+                } else {
+                    self.window.show();
+                    self.space();
+                }
+            }
+            HIDE if !self.view.picking => self.window.hide(),
+            PICK => self.pick(),
             FOLDER => {
-                Command::new("explorer.exe")
-                    .arg(config::videos()?)
-                    .spawn()?;
+                if let Some(dir) = &self.view.folder {
+                    anyhow::ensure!(dir.is_dir(), "Папка недоступна. Выберите другую.");
+                    Command::new("explorer.exe").arg(dir).spawn()?;
+                } else {
+                    self.window.show();
+                    self.pick();
+                }
+            }
+            CHIME => {
+                self.view.s.chime = !self.view.s.chime;
+                self.store()?;
             }
             UPDATE if !self.view.locked => {
                 if let Some(update) = self.offer.take() {
@@ -91,60 +153,60 @@ impl App {
                     self.check(true)
                 }
             }
-            TOGGLE => {
-                self.generation += 1;
-                self.view.seconds = 0.;
-                self.view.bytes = 0;
-                if self.capture.take().is_some() {
-                    self.view.active = false;
-                    self.view.notice = "Буфер очищен".into();
-                    self.window.notify("Повтор выключен");
-                } else {
+            TOGGLE if !self.view.stopping && !self.view.picking => {
+                if self.capture.is_some() {
+                    self.stop();
+                } else if let Some(dir) = self.view.folder.clone() {
                     let d = self.dispatch.clone();
-                    let generation = self.generation;
-                    self.capture = Some(capture::start(self.view.s, move |msg| {
-                        d.send(Event::Failed(generation, msg))
-                    })?);
+                    let mut s = self.view.s;
+                    s.encoder = s.encoder.resolve();
+                    self.capture = Some(capture::start(s, dir, move |result| {
+                        d.send(Event::Stopped(result))
+                    }));
                     self.view.active = true;
-                    self.view.notice = "Закройте окно, чтобы свернуть в трей".into();
-                    self.window.notify("Захват экрана включён");
+                    self.view.notice = "Esc   ·   скрыть настройки и продолжить запись".into();
+                    self.window.notify("Запуск записи");
+                } else {
+                    self.window.show();
+                    self.message("Выберите папку и включите повтор");
+                    self.pick();
                 }
             }
-            SAVE if !self.view.saving => {
+            SAVE if !self.view.saving && !self.view.stopping => {
                 let Some(session) = &self.capture else {
                     self.message("Сначала включите повтор");
                     return Ok(());
                 };
-                let clip = match session.buffer.lock().unwrap().snapshot() {
-                    Ok(clip) => clip,
-                    Err(_) => {
-                        self.view.notice = "Буфер заполняется. Повторите через секунду".into();
-                        self.window.notify(&self.view.notice);
-                        return Ok(());
-                    }
-                };
+                if session.stats().is_some_and(|(secs, _)| secs < 0.5) {
+                    self.message("Подождите первый ключевой кадр");
+                    return Ok(());
+                }
                 self.view.saving = true;
-                self.view.notice = "Записываю MP4…".into();
+                self.view.notice = "Сохраняю повтор…".into();
                 let d = self.dispatch.clone();
-                thread::spawn(move || {
-                    let result = config::videos()
-                        .and_then(|dir| capture::save(clip, &dir))
-                        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned());
-                    d.send(Event::Saved(result));
+                session.save(self.view.folder.clone().unwrap(), move |out| {
+                    d.send(Event::Saved(out))
                 });
             }
-            _ if !self.view.active => {
+            _ if !self.view.active && !self.view.picking => {
                 let s = &mut self.view.s;
                 match id {
                     SOUND => s.sound = !s.sound,
+                    MIC => s.mic = !s.mic,
                     CURSOR => s.cursor = !s.cursor,
-                    10..=13 => s.seconds = LENGTHS[id - 10],
-                    14..=15 => s.fps = 30 * (id as u32 - 13),
-                    16..=19 => s.mbps = RATES[id - 16],
-                    20..=23 => s.output = id as u32 - 20,
+                    RAM | DISK => s.disk = id == DISK,
+                    40..=45 => s.seconds = LENGTHS[id - LENGTH],
+                    50..=53 => s.mbps = RATES[id - RATE],
+                    60..=63 => s.fps = FPS[id - FRAMES],
+                    70..=72 => s.encoder = [Encoder::Auto, Encoder::Nvidia, Encoder::Amd][id - GPU],
+                    20..=23 => {
+                        s.output = id as u32 - 20;
+                        s.both = false;
+                    }
+                    BOTH => s.both = true,
                     _ => return Ok(()),
                 }
-                s.store()?;
+                self.store()?;
                 self.view.notice = self.hint();
             }
             _ => {}
@@ -153,10 +215,16 @@ impl App {
     }
 
     fn hint(&self) -> String {
-        if !self.view.save_key {
+        if self.view.shortcut.is_empty() {
+            "Обе клавиши панели заняты. Откройте настройки через трей".into()
+        } else if !self.view.save_key {
             "Alt + F10 занято. Используйте кнопку или трей".into()
         } else if !self.toggle_key {
             "Alt + Shift + F10 занято. Включайте кнопкой".into()
+        } else if !self.view.s.disk && config::low_memory(self.view.s.buffer_bytes()) {
+            "Мало свободной RAM. Сократите клип или выберите диск".into()
+        } else if self.view.s.fps >= 120 {
+            "Высокий FPS увеличит нагрузку на GPU".into()
         } else {
             "Alt + Shift + F10   ·   включить или остановить".into()
         }
@@ -167,17 +235,52 @@ impl App {
     }
     fn event(&mut self, event: Event) -> Result<()> {
         match event {
-            Event::Failed(generation, msg) if self.generation == generation => {
+            Event::Stopped(result) => {
                 self.capture.take();
                 self.view.active = false;
+                self.view.stopping = false;
                 self.view.seconds = 0.;
                 self.view.bytes = 0;
-                anyhow::bail!("{msg}")
+                if self.exiting {
+                    unsafe {
+                        PostMessageW(self.window.0, ACTION, EXIT, 0);
+                    }
+                    return Ok(());
+                }
+                self.space();
+                result?;
+                self.message("Повтор выключен. Буфер очищен");
             }
-            Event::Failed(..) => {}
+            Event::Picked(result) => {
+                self.view.picking = false;
+                self.window.show();
+                if let Some(path) = result? {
+                    self.view.folder = Some(path);
+                    self.view.free = None;
+                    self.store()?;
+                    self.space();
+                    self.view.notice = self.hint();
+                }
+            }
+            Event::Space(path, free) => {
+                if self.view.folder.as_ref() == Some(&path) {
+                    self.view.free = free;
+                }
+            }
             Event::Saved(result) => {
                 self.view.saving = false;
-                self.message(&format!("Сохранено   ·   {}", result?));
+                self.space();
+                let name = result?;
+                if self.view.s.chime {
+                    unsafe {
+                        PlaySoundW(
+                            w!("SystemAsterisk"),
+                            null_mut(),
+                            SND_ALIAS | SND_ASYNC | SND_SYSTEM,
+                        );
+                    }
+                }
+                self.message(&format!("Сохранено   ·   {name}"));
             }
             Event::Checked(manual, result) => {
                 self.view.locked = false;
@@ -206,7 +309,7 @@ impl App {
     }
     fn report(&mut self, result: Result<()>) {
         if let Err(e) = result {
-            self.message(&e.to_string());
+            self.message(&format!("{e:#}"));
             self.window.render(&self.view, false);
             if self.window.visible() {
                 self.window.error(&format!("{e:#}"));
@@ -215,8 +318,8 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        if let Some(session) = &self.capture {
-            (self.view.seconds, self.view.bytes) = session.buffer.lock().unwrap().stats();
+        if let Some(stats) = self.capture.as_ref().and_then(capture::Session::stats) {
+            (self.view.seconds, self.view.bytes) = stats;
             self.window.render(&self.view, true);
         }
     }
@@ -228,6 +331,17 @@ fn run() -> Result<()> {
     };
     let hwnd = window.0;
     let (tx, rx) = mpsc::channel();
+    let prefs = Preferences::load();
+    let shortcut = unsafe {
+        if RegisterHotKey(hwnd, PANEL as i32, MOD_ALT | MOD_NOREPEAT, 0x5a) != 0 {
+            "Alt + Z"
+        } else if RegisterHotKey(hwnd, PANEL as i32, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x5a) != 0
+        {
+            "Alt + Shift + Z"
+        } else {
+            ""
+        }
+    };
     let mut app = App {
         window,
         dispatch: Dispatch {
@@ -235,14 +349,17 @@ fn run() -> Result<()> {
             tx,
         },
         view: View {
-            s: config::Settings::load(),
+            s: prefs.settings,
+            folder: prefs.directory,
+            shortcut,
+            detected: Encoder::Auto.resolve(),
             save_key: unsafe {
                 RegisterHotKey(hwnd, SAVE as i32, MOD_ALT | MOD_NOREPEAT, VK_F10.into()) != 0
             },
             ..Default::default()
         },
         capture: None,
-        generation: 0,
+        exiting: false,
         offer: None,
         installing: false,
         toggle_key: unsafe {
@@ -259,7 +376,15 @@ fn run() -> Result<()> {
         app.check(false);
     }
     app.window.render(&app.view, false);
-    app.window.show();
+    if app.view.folder.is_none() || shortcut != "Alt + Z" {
+        let next = if app.view.folder.is_none() {
+            " · выберите папку для клипов"
+        } else {
+            ""
+        };
+        app.window
+            .notify(&format!("Настройки в трее · {shortcut}{next}"));
+    }
     unsafe {
         let mut msg = MSG::default();
         let mut ticking = false;

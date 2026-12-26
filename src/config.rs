@@ -1,13 +1,74 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{env, ffi::OsString, fs, os::windows::ffi::OsStringExt, path::PathBuf, ptr::null_mut};
-use windows_sys::Win32::{
-    System::Com::CoTaskMemFree,
-    UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath},
+use std::{
+    env, fs,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    ptr::null_mut,
 };
+use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Preferences {
+    #[serde(flatten)]
+    pub settings: Settings,
+    pub directory: Option<PathBuf>,
+}
+
+pub const LENGTHS: [u32; 6] = [15, 30, 60, 120, 300, 600];
+pub const RATES: [u32; 4] = [4, 8, 12, 16];
+pub const FPS: [u32; 4] = [30, 60, 120, 240];
+
+#[derive(Clone, Copy, Debug, PartialEq, Default, Deserialize, Serialize)]
+pub enum Encoder {
+    #[default]
+    Auto,
+    Nvidia,
+    Amd,
+}
+
+impl Encoder {
+    pub fn resolve(self) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        use windows_sys::Win32::Graphics::Gdi::*;
+        let mut d = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        for i in 0..32 {
+            if unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut d, 0) } == 0 {
+                break;
+            }
+            if d.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0 {
+                let id = String::from_utf16_lossy(&d.DeviceID);
+                let label = String::from_utf16_lossy(&d.DeviceString);
+                if id.contains("VEN_1002") || label.contains("AMD") || label.contains("Radeon") {
+                    return Self::Amd;
+                }
+                break;
+            }
+        }
+        Self::Nvidia
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Авто",
+            Self::Nvidia => "NVENC",
+            Self::Amd => "AMF",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Settings {
+    pub disk: bool,
+    pub both: bool,
+    pub mic: bool,
+    pub chime: bool,
+    pub encoder: Encoder,
     pub seconds: u32,
     pub fps: u32,
     pub mbps: u32,
@@ -20,6 +81,11 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             seconds: 30,
+            disk: false,
+            both: false,
+            mic: false,
+            chime: true,
+            encoder: Encoder::Auto,
             fps: 30,
             mbps: 8,
             output: 0,
@@ -30,6 +96,43 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn audio(self) -> bool {
+        self.sound || self.mic
+    }
+    pub fn screens(self) -> Vec<u32> {
+        if self.both {
+            vec![0, 1]
+        } else {
+            vec![self.output]
+        }
+    }
+    pub fn clip_bytes(self) -> u64 {
+        let bps = self.mbps as u64 * 1_000_000 + u64::from(self.audio()) * 160_000;
+        bps * self.seconds as u64 / 8 * if self.both { 2 } else { 1 }
+    }
+    pub fn buffer_bytes(self) -> u64 {
+        let streams = if self.both { 2 } else { 1 };
+        let overhead = (u64::from(self.fps) * 100 + 10_000) * streams;
+        (self.clip_bytes() * 105 / 100 + overhead * self.seconds as u64) * (self.seconds as u64 + 1)
+            / self.seconds as u64
+    }
+    pub fn stream_limit(self) -> usize {
+        let per = self.buffer_bytes() / if self.both { 2 } else { 1 };
+        (per * 115 / 100 + 4 * 1024 * 1024) as usize
+    }
+
+    pub fn disk_bytes(self) -> u64 {
+        self.clip_bytes() + if self.disk { self.buffer_bytes() } else { 0 }
+    }
+    pub fn ram_bytes(self) -> u64 {
+        if self.disk {
+            self.buffer_bytes() * 2 / (self.seconds as u64 + 1)
+        } else {
+            self.buffer_bytes()
+        }
+    }
+}
+impl Preferences {
     fn file() -> Result<PathBuf> {
         Ok(
             PathBuf::from(env::var_os("LOCALAPPDATA").context("Нет LOCALAPPDATA")?)
@@ -41,10 +144,11 @@ impl Settings {
             .ok()
             .and_then(|path| fs::read(path).ok())
             .and_then(|data| serde_json::from_slice::<Self>(&data).ok())
-            .filter(|s| {
-                [15, 30, 60, 120].contains(&s.seconds)
-                    && [30, 60].contains(&s.fps)
-                    && [4, 8, 12, 16].contains(&s.mbps)
+            .filter(|prefs| {
+                let s = prefs.settings;
+                LENGTHS.contains(&s.seconds)
+                    && FPS.contains(&s.fps)
+                    && RATES.contains(&s.mbps)
                     && s.output < 4
             })
             .unwrap_or_default()
@@ -59,23 +163,38 @@ impl Settings {
     }
 }
 
-pub fn videos() -> Result<PathBuf> {
-    unsafe {
-        let mut raw = null_mut();
-        ensure!(
-            SHGetKnownFolderPath(&FOLDERID_Videos, 0, null_mut(), &mut raw) >= 0,
-            "Не найдена папка «Видео»"
-        );
-        let mut len = 0;
-        while *raw.add(len) != 0 {
-            len += 1
-        }
-        let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, len)))
-            .join("Rust Replay");
-        CoTaskMemFree(raw.cast());
-        fs::create_dir_all(&path)?;
-        Ok(path)
-    }
+pub fn low_memory(bytes: u64) -> bool {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut status) != 0 && bytes > status.ullAvailPhys / 2 }
+}
+
+pub fn space(path: &Path) -> Result<u64> {
+    ensure!(
+        path.is_absolute() && path.is_dir(),
+        "Папка недоступна. Выберите другую."
+    );
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    ensure!(
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, null_mut(), null_mut()) } != 0,
+        "Не удалось проверить место на диске"
+    );
+    Ok(free)
+}
+
+pub fn check_space(path: &Path, bytes: u64) -> Result<()> {
+    let free = space(path)?;
+    ensure!(
+        free >= bytes,
+        "Недостаточно места. Доступно {}, нужно около {}.",
+        size(free),
+        size(bytes)
+    );
+    Ok(())
 }
 
 pub fn executable(name: &str) -> Result<PathBuf> {
@@ -84,4 +203,42 @@ pub fn executable(name: &str) -> Result<PathBuf> {
         .map(|p| p.join(name))
         .find(|p| p.is_file())
         .with_context(|| format!("Установите {name} и перезапустите Rust Replay"))
+}
+
+pub fn size(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} ГБ", bytes as f64 / 1e9)
+    } else {
+        format!("{:.0} МБ", bytes as f64 / 1e6)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_settings_keep_microphone_off() {
+        let prefs: Preferences = serde_json::from_str(
+            r#"{"seconds":30,"fps":60,"mbps":16,"output":0,"sound":true,"cursor":true}"#,
+        )
+        .unwrap();
+        let s = prefs.settings;
+        assert!(prefs.directory.is_none());
+        assert_eq!(s.fps, 60);
+        assert!(s.sound && !s.mic && !s.both && s.chime);
+    }
+    #[test]
+    fn estimates_account_for_two_streams_and_muxing() {
+        let a = Settings {
+            seconds: 600,
+            mbps: 16,
+            fps: 240,
+            ..Default::default()
+        };
+        let b = Settings { both: true, ..a };
+        assert_eq!(a.clip_bytes(), 1_212_000_000);
+        assert_eq!(b.buffer_bytes(), 2 * a.buffer_bytes());
+        assert_eq!(a.stream_limit(), b.stream_limit());
+        assert!(a.stream_limit() as u64 > a.buffer_bytes() && a.buffer_bytes() > a.clip_bytes());
+    }
 }
