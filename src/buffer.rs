@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::mp4::Fragment;
+use crate::mp4::{AudioEnds, Fragment};
 const CLOCK: u64 = 90_000;
 
 #[derive(Clone)]
@@ -97,7 +97,7 @@ pub struct Buffer {
     waiting_bytes: usize,
     init: Arc<Vec<u8>>,
     end: u64,
-    audio: Option<u64>,
+    audio: AudioEnds,
     pub recording: Option<crate::library::Recording>,
 }
 
@@ -113,8 +113,17 @@ impl Buffer {
             waiting_bytes: 0,
             init: Arc::default(),
             end: 0,
-            audio: None,
+            audio: AudioEnds::default(),
             recording: None,
+        }
+    }
+
+    fn advance(&mut self, info: Fragment) {
+        self.end = info.end.unwrap_or(self.end);
+        for (previous, current) in self.audio.iter_mut().zip(info.audio) {
+            if current.is_some() {
+                *previous = current;
+            }
         }
     }
 
@@ -132,13 +141,8 @@ impl Buffer {
         if let Some(record) = &mut self.recording {
             record.append(bytes)?;
             if let Some(info) = info {
-                if let Some(end) = info.end {
-                    self.end = end;
-                }
-                if info.audio.is_some() {
-                    self.audio = info.audio;
-                }
                 self.bytes = record.len as usize;
+                self.advance(info);
             }
             return Ok(());
         }
@@ -159,8 +163,7 @@ impl Buffer {
                 data: Block::Memory(Arc::default()),
             });
         }
-        self.end = info.end.unwrap_or(self.end);
-        self.audio = info.audio.or(self.audio);
+        self.advance(info);
         if let Some(group) = self.groups.back_mut() {
             group.data.open().extend_from_slice(bytes);
             group.fragments.push((self.end, group.data.len()));
@@ -207,7 +210,11 @@ impl Buffer {
     }
 
     pub fn drift(&self) -> Option<i64> {
-        self.audio.map(|end| (end as i64 - self.end as i64) / 90)
+        self.audio
+            .iter()
+            .flatten()
+            .max_by_key(|end| end.abs_diff(self.end))
+            .map(|&end| ((i128::from(end) - i128::from(self.end)) / 90) as i64)
     }
 
     fn ready_start(&self) -> Result<u64> {
@@ -287,7 +294,7 @@ mod tests {
             key,
             start: Some(start),
             end: Some(end),
-            audio: None,
+            audio: AudioEnds::default(),
         }
     }
 
@@ -331,6 +338,42 @@ mod tests {
     }
 
     #[test]
+    fn shared_cut_survives_disk_rotation_and_release() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut fast = Buffer::new(2, 1024, Some(dir.path().into()));
+        let mut slow = Buffer::new(2, 1024, None);
+        for ring in [&mut fast, &mut slow] {
+            ring.push(None, b"init")?;
+            for i in 0..7 {
+                ring.push(
+                    Some(video(i * CLOCK / 2, (i + 1) * CLOCK / 2, i % 2 == 0)),
+                    &[i as u8],
+                )?;
+            }
+        }
+        for i in 7..9 {
+            fast.push(
+                Some(video(i * CLOCK / 2, (i + 1) * CLOCK / 2, i % 2 == 0)),
+                &[i as u8],
+            )?;
+        }
+        let clips = slow.snapshot_pair(&fast, 2)?;
+        for i in 5..12 {
+            fast.push(Some(video(i * CLOCK, (i + 1) * CLOCK, true)), b"later")?;
+        }
+        assert!(slow.snapshot_pair(&fast, 2).is_err());
+        drop((fast, slow));
+        for clip in clips {
+            assert_eq!(clip.1, 1.5);
+            let mut out = vec![];
+            clip.write(&mut out)?;
+            assert_eq!(out, b"init\x04\x05\x06");
+        }
+        assert_eq!(dir.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn missing_keyframes_and_backward_timestamps_fail_cleanly() -> Result<()> {
         let mut ring = Buffer::new(15, 4, None);
         ring.push(None, b"init")?;
@@ -365,7 +408,7 @@ mod tests {
                         key: true,
                         start: Some(i * CLOCK),
                         end: Some((i + 1) * CLOCK),
-                        audio: Some((i + 1) * CLOCK + 900),
+                        audio: [Some((i + 1) * CLOCK + 900), None, None, None],
                     }),
                     &[i as u8],
                 )?;

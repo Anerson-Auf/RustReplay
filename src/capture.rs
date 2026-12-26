@@ -542,6 +542,36 @@ mod roundtrip;
 mod tests {
     use super::*;
     #[test]
+    fn drift_uses_the_largest_signed_offset_across_displays() -> Result<()> {
+        let mut rings = vec![];
+        for audio in [
+            [Some(92_700), None, None, None],
+            [Some(72_000), Some(90_000), None, None],
+        ] {
+            let mut ring = Buffer::new(15, 4096, None);
+            ring.push(
+                Some(crate::mp4::Fragment {
+                    key: true,
+                    start: Some(0),
+                    end: Some(90_000),
+                    audio,
+                }),
+                b"fragment",
+            )?;
+            rings.push(Arc::new(Mutex::new(ring)));
+        }
+        let session = Session {
+            quota: 0,
+            stop: mpsc::channel().0,
+            rings: rings.iter().map(Arc::downgrade).collect(),
+        };
+        assert_eq!(session.drift(), Some(-200));
+        rings.pop();
+        assert_eq!(session.drift(), Some(30));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires an interactive desktop, gfxcapture and NVENC"]
     fn own_window_record_and_trim() -> Result<()> {
         use crate::library;

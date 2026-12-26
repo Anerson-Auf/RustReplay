@@ -110,6 +110,21 @@ struct App {
     started: std::time::Instant,
 }
 
+fn retry_replay(retries: u8, uptime_secs: u64, manual: bool, continuous: bool) -> bool {
+    !manual && !continuous && retries < 3 && (uptime_secs >= 2 || retries > 0)
+}
+
+#[test]
+fn retry_only_running_replay_up_to_three_times() {
+    assert!(!retry_replay(0, 1, false, false));
+    assert!(!retry_replay(0, 10, true, false));
+    assert!(!retry_replay(0, 10, false, true));
+    assert!(retry_replay(0, 2, false, false));
+    assert!(retry_replay(1, 0, false, false));
+    assert!(retry_replay(2, 0, false, false));
+    assert!(!retry_replay(3, 10, false, false));
+}
+
 impl App {
     fn check(&mut self, manual: bool) {
         self.view.locked = true;
@@ -510,11 +525,13 @@ impl App {
                     unsafe {
                         PostMessageW(self.window.0, ACTION, EXIT, 0);
                     }
-                } else if !manual
-                    && result.is_err()
-                    && self.retries < 3
-                    && !self.view.s.continuous
-                    && (self.started.elapsed().as_secs() >= 2 || self.retries > 0)
+                } else if result.is_err()
+                    && retry_replay(
+                        self.retries,
+                        self.started.elapsed().as_secs(),
+                        manual,
+                        self.view.s.continuous,
+                    )
                 {
                     self.retries += 1;
                     self.view.restarting = true;

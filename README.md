@@ -56,7 +56,7 @@ Auto uses the primary adapter. H.264, HEVC and AV1 need encoding support in the 
 
 **Audio** lets you set playback, Discord and microphone gain from 0 to 200%. Choose the system mix, exclude one running app, or isolate game audio. App isolation uses Windows process loopback on Windows 11. When Discord is separate, it is removed from system playback. Choose game-only audio to isolate Discord alongside other applications.
 
-Enable **Mix + separate** with multiple sources to keep the default stereo mix and individual AAC tracks for editing. Noise reduction and push-to-talk apply to the microphone. The panel flags an A/V timestamp difference above 120 ms.
+Enable <strong>Mix + separate</strong> with multiple sources to keep the default stereo mix and individual AAC tracks for editing. Noise reduction and push-to-talk apply to the microphone. The panel shows the largest audio offset across all tracks and displays when it exceeds 120 ms.
 
 ### Storage and recovery
 

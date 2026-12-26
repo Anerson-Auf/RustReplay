@@ -5,6 +5,8 @@ use std::io::{BufReader, Read};
 const MAX_BOX: usize = 32 * 1024 * 1024;
 const VIDEO_HZ: u64 = 90_000;
 const AUDIO_HZ: u64 = 48_000;
+// FFmpeg maps video to track 1, then the mix and up to three isolated sources.
+pub type AudioEnds = [Option<u64>; 4];
 
 fn invalid() -> &'static str {
     tr("Invalid MP4 fragment", "Повреждён фрагмент MP4")
@@ -37,7 +39,7 @@ pub struct Fragment {
     pub key: bool,
     pub start: Option<u64>,
     pub end: Option<u64>,
-    pub audio: Option<u64>,
+    pub audio: AudioEnds,
 }
 
 fn track(data: &[u8], info: &mut Fragment) -> Result<()> {
@@ -102,7 +104,8 @@ fn track(data: &[u8], info: &mut Fragment) -> Result<()> {
                     }
                     info.end = Some(end);
                 } else {
-                    info.audio = Some(end.saturating_mul(VIDEO_HZ) / AUDIO_HZ);
+                    let slot = info.audio.get_mut((id - 2) as usize).context(invalid())?;
+                    *slot = Some(end.saturating_mul(VIDEO_HZ) / AUDIO_HZ);
                 }
             }
             _ => {}
@@ -159,6 +162,52 @@ pub fn read(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn audio_track(id: u32, end: u32) -> Vec<u8> {
+        let mut data = vec![];
+        for (kind, words) in [
+            (b"tfhd", &[8, id, 1024][..]),
+            (b"tfdt", &[0, end - 1024][..]),
+            (b"trun", &[0, 1][..]),
+        ] {
+            data.extend_from_slice(&(8 + words.len() as u32 * 4).to_be_bytes());
+            data.extend_from_slice(kind);
+            for word in words {
+                data.extend_from_slice(&word.to_be_bytes());
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn an_aligned_last_track_cannot_hide_a_lagging_mix() -> Result<()> {
+        let mut ring = crate::buffer::Buffer::new(15, 4096, None);
+        let mut fragment = Fragment {
+            key: true,
+            start: Some(0),
+            end: Some(VIDEO_HZ),
+            ..Default::default()
+        };
+        track(&audio_track(2, 38_400), &mut fragment)?;
+        for id in 3..=5 {
+            track(&audio_track(id, 48_000), &mut fragment)?;
+        }
+        ring.push(Some(fragment), b"first")?;
+        assert_eq!(ring.drift(), Some(-200));
+        let mut next = Fragment {
+            start: Some(VIDEO_HZ),
+            end: Some(2 * VIDEO_HZ),
+            ..Default::default()
+        };
+        for id in 3..=5 {
+            track(&audio_track(id, 96_000), &mut next)?;
+        }
+        ring.push(Some(next), b"next")?;
+        assert_eq!(ring.drift(), Some(-1200));
+        Ok(())
+    }
+
     #[test]
     fn rejects_truncated_and_oversized_boxes() {
         for data in [
