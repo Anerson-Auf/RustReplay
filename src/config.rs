@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,7 +55,7 @@ impl Encoder {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Авто",
+            Self::Auto => tr("Auto", "Авто"),
             Self::Nvidia => "NVENC",
             Self::Amd => "AMF",
         }
@@ -64,6 +65,7 @@ impl Encoder {
 #[derive(Clone, Copy, PartialEq, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub language: crate::locale::Language,
     pub disk: bool,
     pub both: bool,
     pub mic: bool,
@@ -80,6 +82,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: Default::default(),
             seconds: 30,
             disk: false,
             both: false,
@@ -134,10 +137,11 @@ impl Settings {
 }
 impl Preferences {
     fn file() -> Result<PathBuf> {
-        Ok(
-            PathBuf::from(env::var_os("LOCALAPPDATA").context("Нет LOCALAPPDATA")?)
-                .join("Rust Replay/settings.json"),
+        Ok(PathBuf::from(
+            env::var_os("LOCALAPPDATA")
+                .context(tr("LOCALAPPDATA is missing", "Нет LOCALAPPDATA"))?,
         )
+        .join("Rust Replay/settings.json"))
     }
     pub fn load() -> Self {
         Self::file()
@@ -175,13 +179,19 @@ pub fn low_memory(bytes: u64) -> bool {
 pub fn space(path: &Path) -> Result<u64> {
     ensure!(
         path.is_absolute() && path.is_dir(),
-        "Папка недоступна. Выберите другую."
+        tr(
+            "Folder unavailable. Choose a different folder.",
+            "Папка недоступна. Выберите другую."
+        )
     );
     let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;
     ensure!(
         unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, null_mut(), null_mut()) } != 0,
-        "Не удалось проверить место на диске"
+        tr(
+            "Could not check free disk space",
+            "Не удалось проверить место на диске"
+        )
     );
     Ok(free)
 }
@@ -190,9 +200,12 @@ pub fn check_space(path: &Path, bytes: u64) -> Result<()> {
     let free = space(path)?;
     ensure!(
         free >= bytes,
-        "Недостаточно места. Доступно {}, нужно около {}.",
-        size(free),
-        size(bytes)
+        tr_format!(
+            "Not enough space. {} available, about {} required.",
+            "Недостаточно места. Доступно {}, нужно около {}.",
+            size(free),
+            size(bytes)
+        )
     );
     Ok(())
 }
@@ -202,14 +215,19 @@ pub fn executable(name: &str) -> Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .map(|p| p.join(name))
         .find(|p| p.is_file())
-        .with_context(|| format!("Установите {name} и перезапустите Rust Replay"))
+        .with_context(|| {
+            tr_format!(
+                "Install {name} and restart Rust Replay",
+                "Установите {name} и перезапустите Rust Replay"
+            )
+        })
 }
 
 pub fn size(bytes: u64) -> String {
     if bytes >= 1_000_000_000 {
-        format!("{:.2} ГБ", bytes as f64 / 1e9)
+        tr_format!("{:.2} GB", "{:.2} ГБ", bytes as f64 / 1e9)
     } else {
-        format!("{:.0} МБ", bytes as f64 / 1e6)
+        tr_format!("{:.0} MB", "{:.0} МБ", bytes as f64 / 1e6)
     }
 }
 

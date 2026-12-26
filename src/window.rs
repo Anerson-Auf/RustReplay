@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::{
     config::{self, Encoder, FPS, LENGTHS, RATES, Settings},
     update::VERSION,
@@ -48,6 +49,18 @@ pub const LENGTH: usize = 40;
 pub const RATE: usize = 50;
 pub const FRAMES: usize = 60;
 pub const GPU: usize = 70;
+pub const LANGUAGE: usize = 38;
+pub const LANG_OPT: usize = 80;
+
+#[derive(Default, Clone)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    Downloading,
+    Offer(String),
+    Installed,
+}
 const CLASS: *const u16 = w!("RustReplay.Native.1");
 const WIDTH: i32 = 484;
 const HEIGHT: i32 = 594;
@@ -72,7 +85,7 @@ pub struct View {
     pub seconds: f32,
     pub bytes: usize,
     pub notice: String,
-    pub update: String,
+    pub update: UpdateState,
     pub locked: bool,
     pub save_key: bool,
 }
@@ -187,13 +200,13 @@ impl Canvas {
         self.label(rect(57, 9, 130, 36), "Rust Replay", 20, TEXT, 650, DT_LEFT);
         let s = v.s;
         let (title, dot) = if v.stopping {
-            ("Останавливаем…", ORANGE)
+            (tr("Stopping…", "Останавливаем…"), ORANGE)
         } else if !v.active {
-            ("Повтор выключен", 0x969da9)
+            (tr("Replay off", "Повтор выключен"), 0x969da9)
         } else if v.bytes == 0 {
-            ("Запуск захвата…", ORANGE)
+            (tr("Starting…", "Запуск захвата…"), ORANGE)
         } else {
-            ("Идёт запись", ORANGE)
+            (tr("Recording", "Идёт запись"), ORANGE)
         };
         self.fill(rect(18, 55, 448, 91), CARD, 0x2a2d34, 12);
         self.fill(rect(34, 75, 9, 9), dot, dot, 5);
@@ -209,12 +222,14 @@ impl Canvas {
             DT_RIGHT,
         );
         let clip = if s.both { "2 MP4" } else { "MP4" };
-        let estimate = format!(
+        let estimate = tr_format!(
+            "Buffer ≈ {}    ·    {clip} ≈ {}",
             "Буфер ≈ {}    ·    {clip} ≈ {}",
             config::size(s.buffer_bytes()),
             config::size(s.clip_bytes())
         );
-        let current = format!(
+        let current = tr_format!(
+            "{} buffered    ·    {clip} now ≈ {}",
             "{} в буфере    ·    {clip} сейчас ≈ {}",
             config::size(v.bytes as u64),
             config::size(v.bytes as u64 * 100 / 105)
@@ -232,7 +247,14 @@ impl Canvas {
         if width > 1 {
             self.fill(rect(34, 126, width, 5), ORANGE, ORANGE, 2);
         }
-        for (i, name) in ["Длина", "Кадры/с", "Мбит/с", "Буфер"].iter().enumerate()
+        for (i, name) in [
+            tr("Length", "Длина"),
+            tr("FPS", "Кадры/с"),
+            tr("Mbps", "Мбит/с"),
+            tr("Buffer", "Буфер"),
+        ]
+        .iter()
+        .enumerate()
         {
             self.label(
                 rect(20, 198 + 39 * i as i32, 90, 31),
@@ -244,14 +266,16 @@ impl Canvas {
             );
         }
         let cost = if s.disk {
-            format!(
+            tr_format!(
+                "RAM ≈ {}  ·  Disk ≈ {}  ·  Writes ≈ {}/h",
                 "RAM ≈ {}  ·  Диск ≈ {}  ·  Запись ≈ {}/ч",
                 config::size(s.ram_bytes()),
                 config::size(s.disk_bytes()),
                 config::size(s.buffer_bytes() * 3600 / (s.seconds as u64 + 1))
             )
         } else {
-            format!(
+            tr_format!(
+                "RAM ≈ {}  ·  Disk on save ≈ {}",
                 "RAM ≈ {}  ·  Диск при сохранении ≈ {}",
                 config::size(s.ram_bytes()),
                 config::size(s.disk_bytes())
@@ -259,8 +283,14 @@ impl Canvas {
         };
         self.label(rect(20, 351, 443, 25), &cost, 13, MUTED, 400, DT_LEFT);
         let (space, color) = match (v.folder.as_ref(), v.free) {
-            (None, _) => ("Укажите папку для сохранения".to_string(), ORANGE),
-            (_, None) => ("Не удалось проверить диск".to_string(), ORANGE),
+            (None, _) => (
+                tr("Choose where to save clips", "Укажите папку для сохранения").to_string(),
+                ORANGE,
+            ),
+            (_, None) => (
+                tr("Could not check disk space", "Не удалось проверить диск").to_string(),
+                ORANGE,
+            ),
             (_, Some(free))
                 if free
                     < if v.active {
@@ -270,11 +300,18 @@ impl Canvas {
                     } =>
             {
                 (
-                    format!("Мало места · свободно {}", config::size(free)),
+                    tr_format!(
+                        "Low disk space · {} free",
+                        "Мало места · свободно {}",
+                        config::size(free)
+                    ),
                     ORANGE,
                 )
             }
-            (_, Some(free)) => (format!("Свободно {}", config::size(free)), MUTED),
+            (_, Some(free)) => (
+                tr_format!("{} free", "Свободно {}", config::size(free)),
+                MUTED,
+            ),
         };
         self.label(rect(20, 452, 285, 23), &space, 13, color, 400, DT_LEFT);
         self.label(
@@ -310,10 +347,10 @@ impl Canvas {
         let primary = (id == TOGGLE && !v.active) || (id == SAVE && v.active);
         let (mut bg, mut fg, mut border) = if primary && !disabled {
             (ORANGE, 0x1b100d, ORANGE)
-        } else if matches!(id, UPDATE | FOLDER | HIDE) {
+        } else if matches!(id, UPDATE | LANGUAGE | FOLDER | HIDE) {
             (
                 BG,
-                if id == FOLDER || v.update.starts_with("Обновить") {
+                if id == FOLDER || matches!(v.update, UpdateState::Offer(_)) {
                     ORANGE
                 } else {
                     MUTED
@@ -351,7 +388,7 @@ impl Canvas {
         self.label(
             area,
             &caption(id, v),
-            if matches!(id, UPDATE | FOLDER | HIDE | PICK | 40..=45) {
+            if matches!(id, UPDATE | LANGUAGE | FOLDER | HIDE | PICK | 40..=45) {
                 13
             } else {
                 14
@@ -371,55 +408,72 @@ fn caption(id: usize, v: &View) -> String {
     let flag = |name: &str, on: bool| format!("{}  {name}", if on { "✓" } else { "−" });
     match id {
         TOGGLE => if v.stopping {
-            "Остановка…"
+            tr("Stopping…", "Остановка…")
         } else if v.active {
-            "Отключить повтор"
+            tr("Stop replay", "Отключить повтор")
         } else {
-            "Включить повтор"
+            tr("Start replay", "Включить повтор")
         }
         .into(),
         SAVE => if v.saving {
-            "Сохранение…"
+            tr("Saving…", "Сохранение…")
         } else if v.save_key {
-            "Сохранить   Alt + F10"
+            tr("Save clip   Alt + F10", "Сохранить   Alt + F10")
         } else {
-            "Сохранить клип"
+            tr("Save clip", "Сохранить клип")
         }
         .into(),
-        UPDATE => {
-            if v.update.is_empty() {
-                format!("v{VERSION}  ·  Обновления")
+        UPDATE => match &v.update {
+            UpdateState::Idle => tr_format!("v{VERSION}  ·  Updates", "v{VERSION}  ·  Обновления"),
+            UpdateState::Checking => tr("Checking…", "Проверка…").into(),
+            UpdateState::Downloading => tr("Installing…", "Установка…").into(),
+            UpdateState::Offer(version) => {
+                tr_format!("Update to {version}", "Обновить до {version}")
+            }
+            UpdateState::Installed => tr("Restart to update", "Перезапустите").into(),
+        },
+        LANGUAGE => {
+            if v.s.language == crate::locale::Language::System {
+                tr("Auto · EN ▾", "Авто · RU ▾").into()
             } else {
-                v.update.clone()
+                format!("{}  ▾", v.s.language.name())
             }
         }
-        FOLDER => "Открыть".into(),
+        FOLDER => tr("Open", "Открыть").into(),
         PICK => v.folder.as_ref().map_or_else(
-            || "Выбрать папку…".into(),
-            |p| format!("Изменить   ·   {}", p.display()),
+            || tr("Choose folder…", "Выбрать папку…").into(),
+            |p| tr_format!("Change   ·   {}", "Изменить   ·   {}", p.display()),
         ),
         HIDE => "Esc".into(),
-        CHIME => flag("Сигнал", v.s.chime),
-        SOUND => flag("Система", v.s.sound),
-        MIC => flag("Микрофон", v.s.mic),
-        CURSOR => flag("Курсор", v.s.cursor),
+        CHIME => flag(tr("Chime", "Сигнал"), v.s.chime),
+        SOUND => flag(tr("System", "Система"), v.s.sound),
+        MIC => flag(tr("Mic", "Микрофон"), v.s.mic),
+        CURSOR => flag(tr("Cursor", "Курсор"), v.s.cursor),
         RAM => "RAM".into(),
-        DISK => "Диск".into(),
+        DISK => tr("Disk", "Диск").into(),
         OUTPUT => {
             if v.s.both {
-                "Оба экрана   ▾".into()
+                tr("Both displays   ▾", "Оба экрана   ▾").into()
             } else {
-                format!("Экран {}   ▾", v.s.output + 1)
+                tr_format!("Display {}   ▾", "Экран {}   ▾", v.s.output + 1)
             }
         }
         ENCODER => {
             if v.s.encoder == Encoder::Auto {
-                format!("Авто · {}   ▾", v.detected.label())
+                tr_format!("Auto · {}   ▾", "Авто · {}   ▾", v.detected.label())
             } else {
                 format!("H.264 · {}   ▾", v.s.encoder.label())
             }
         }
-        40..=45 => ["15 с", "30 с", "1 мин", "2 мин", "5 мин", "10 мин"][id - LENGTH].into(),
+        40..=45 => [
+            tr("15 s", "15 с"),
+            tr("30 s", "30 с"),
+            tr("1 min", "1 мин"),
+            tr("2 min", "2 мин"),
+            tr("5 min", "5 мин"),
+            tr("10 min", "10 мин"),
+        ][id - LENGTH]
+            .into(),
         50..=53 => RATES[id - RATE].to_string(),
         60..=63 => FPS[id - FRAMES].to_string(),
         _ => String::new(),
@@ -432,8 +486,9 @@ fn button_rect(id: usize) -> RECT {
         SAVE => rect(231, 501, 235, 39),
         FOLDER => rect(384, 418, 82, 32),
         PICK => rect(18, 418, 360, 32),
-        UPDATE => rect(194, 11, 214, 32),
-        HIDE => rect(414, 11, 52, 32),
+        UPDATE => rect(177, 11, 153, 32),
+        LANGUAGE => rect(331, 11, 91, 32),
+        HIDE => rect(425, 11, 41, 32),
         OUTPUT => rect(18, 157, 221, 31),
         ENCODER => rect(245, 157, 221, 31),
         SOUND => rect(18, 379, 105, 31),
@@ -448,9 +503,9 @@ fn button_rect(id: usize) -> RECT {
         _ => unreachable!(),
     }
 }
-const BUTTONS: [usize; 28] = [
+const BUTTONS: [usize; 29] = [
     TOGGLE, SAVE, OUTPUT, ENCODER, 40, 41, 42, 43, 44, 45, 60, 61, 62, 63, 50, 51, 52, 53, RAM,
-    DISK, SOUND, MIC, CURSOR, CHIME, PICK, FOLDER, UPDATE, HIDE,
+    DISK, SOUND, MIC, CURSOR, CHIME, PICK, FOLDER, UPDATE, LANGUAGE, HIDE,
 ];
 
 unsafe extern "system" fn button_proc(
@@ -495,7 +550,16 @@ fn popup(hwnd: HWND, id: usize) {
             GetWindowRect(GetDlgItem(hwnd, id as i32), &mut r);
             point.x = r.left;
             point.y = r.bottom;
-            if id == ENCODER {
+            if id == LANGUAGE {
+                for (i, lang) in crate::locale::OPTIONS.into_iter().enumerate() {
+                    AppendMenuW(
+                        menu,
+                        if lang == v.s.language { MF_CHECKED } else { 0 },
+                        LANG_OPT + i,
+                        wide(lang.name()).as_ptr(),
+                    );
+                }
+            } else if id == ENCODER {
                 for (i, e) in [Encoder::Auto, Encoder::Nvidia, Encoder::Amd]
                     .into_iter()
                     .enumerate()
@@ -518,7 +582,7 @@ fn popup(hwnd: HWND, id: usize) {
                             0
                         },
                         20 + i as usize,
-                        wide(&format!("Экран {}", i + 1)).as_ptr(),
+                        wide(&tr_format!("Display {}", "Экран {}", i + 1)).as_ptr(),
                     );
                 }
                 if count >= 2 {
@@ -526,7 +590,11 @@ fn popup(hwnd: HWND, id: usize) {
                         menu,
                         if v.s.both { MF_CHECKED } else { 0 },
                         BOTH,
-                        w!("Экраны 1 и 2 · два MP4"),
+                        if crate::locale::russian() {
+                            w!("Экраны 1 и 2 · два MP4")
+                        } else {
+                            w!("Displays 1 and 2 · two MP4s")
+                        },
                     );
                 }
             }
@@ -536,7 +604,7 @@ fn popup(hwnd: HWND, id: usize) {
                 menu,
                 0,
                 SHOW,
-                wide(&format!("Настройки   {}", v.shortcut)).as_ptr(),
+                wide(&tr_format!("Settings   {}", "Настройки   {}", v.shortcut)).as_ptr(),
             );
             AppendMenuW(menu, 0, TOGGLE, wide(&caption(TOGGLE, &v)).as_ptr());
             AppendMenuW(
@@ -545,9 +613,27 @@ fn popup(hwnd: HWND, id: usize) {
                 SAVE,
                 wide(&caption(SAVE, &v)).as_ptr(),
             );
-            AppendMenuW(menu, 0, FOLDER, w!("Открыть папку"));
+            AppendMenuW(
+                menu,
+                0,
+                FOLDER,
+                if crate::locale::russian() {
+                    w!("Открыть папку")
+                } else {
+                    w!("Open folder")
+                },
+            );
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, 0, EXIT, w!("Выйти"));
+            AppendMenuW(
+                menu,
+                0,
+                EXIT,
+                if crate::locale::russian() {
+                    w!("Выйти")
+                } else {
+                    w!("Quit")
+                },
+            );
         }
         SetForegroundWindow(hwnd);
         let result = TrackPopupMenu(
@@ -583,7 +669,7 @@ fn tray(hwnd: HWND, op: u32, info: Option<&str>) -> bool {
             format!(
                 "{} · {}",
                 if v.active {
-                    "Rust Replay · Запись"
+                    tr("Rust Replay · Recording", "Rust Replay · Запись")
                 } else {
                     "Rust Replay"
                 },
@@ -627,7 +713,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             }
             WM_COMMAND | WM_HOTKEY => {
                 let id = wp & 0xffff;
-                if matches!(id, OUTPUT | ENCODER) && !VIEW.with_borrow(|v| v.active) {
+                if id == LANGUAGE
+                    || matches!(id, OUTPUT | ENCODER) && !VIEW.with_borrow(|v| v.active)
+                {
                     popup(hwnd, id)
                 } else {
                     PostMessageW(hwnd, ACTION, id, 0);
@@ -686,7 +774,10 @@ impl Window {
             };
             ensure!(
                 RegisterClassW(&class) != 0,
-                "Не удалось зарегистрировать окно"
+                tr(
+                    "Could not register the settings panel",
+                    "Не удалось зарегистрировать окно"
+                )
             );
             let style = WS_POPUP | WS_CLIPCHILDREN;
             let mut r = rect(0, 0, WIDTH, HEIGHT);
@@ -707,7 +798,13 @@ impl Window {
                 module,
                 null(),
             );
-            ensure!(!hwnd.is_null(), "Не удалось создать окно");
+            ensure!(
+                !hwnd.is_null(),
+                tr(
+                    "Could not create the settings panel",
+                    "Не удалось создать окно"
+                )
+            );
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,
@@ -736,7 +833,10 @@ impl Window {
                     module,
                     null(),
                 );
-                ensure!(!child.is_null(), "Не удалось создать кнопку");
+                ensure!(
+                    !child.is_null(),
+                    tr("Could not create a button", "Не удалось создать кнопку")
+                );
                 SetWindowSubclass(child, Some(button_proc), id, 0);
             }
             if !tray(hwnd, NIM_ADD, None) {
@@ -816,7 +916,10 @@ impl Window {
             if stats_only {
                 InvalidateRect(self.0, &rect(18, 55, 448, 91), 0);
             } else {
-                if old.active != v.active || old.shortcut != v.shortcut {
+                if old.active != v.active
+                    || old.shortcut != v.shortcut
+                    || old.s.language != v.s.language
+                {
                     tray(self.0, NIM_MODIFY, None);
                 }
                 for id in BUTTONS {
@@ -826,7 +929,7 @@ impl Window {
                         UPDATE => !v.locked,
                         TOGGLE => !v.stopping,
                         FOLDER => v.folder.is_some(),
-                        HIDE | CHIME => true,
+                        HIDE | CHIME | LANGUAGE => true,
                         _ => !v.active && !v.picking,
                     };
                     EnableWindow(child, enabled.into());

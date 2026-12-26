@@ -1,4 +1,7 @@
 #![windows_subsystem = "windows"]
+#[macro_use]
+mod locale;
+use crate::locale::tr;
 
 mod audio;
 mod buffer;
@@ -62,7 +65,7 @@ struct App {
 impl App {
     fn check(&mut self, manual: bool) {
         self.view.locked = true;
-        self.view.update = "Проверка…".into();
+        self.view.update = UpdateState::Checking;
         let d = self.dispatch.clone();
         thread::spawn(move || d.send(Event::Checked(manual, update::check())));
     }
@@ -96,7 +99,7 @@ impl App {
     fn stop(&mut self) {
         if let Some(session) = &self.capture {
             self.view.stopping = true;
-            self.view.notice = "Освобождаю буфер…".into();
+            self.view.notice = tr("Clearing buffer…", "Освобождаю буфер…").into();
             session.stop();
         }
     }
@@ -108,7 +111,11 @@ impl App {
                 }
                 if self.view.saving || self.installing {
                     self.window.show();
-                    self.view.notice = "Дождитесь завершения операции".into();
+                    self.view.notice = tr(
+                        "Wait for the current operation to finish",
+                        "Дождитесь завершения операции",
+                    )
+                    .into();
                 } else if self.capture.is_some() {
                     self.exiting = true;
                     self.stop();
@@ -131,12 +138,24 @@ impl App {
             PICK => self.pick(),
             FOLDER => {
                 if let Some(dir) = &self.view.folder {
-                    anyhow::ensure!(dir.is_dir(), "Папка недоступна. Выберите другую.");
+                    anyhow::ensure!(
+                        dir.is_dir(),
+                        tr(
+                            "Folder unavailable. Choose a different folder.",
+                            "Папка недоступна. Выберите другую."
+                        )
+                    );
                     Command::new("explorer.exe").arg(dir).spawn()?;
                 } else {
                     self.window.show();
                     self.pick();
                 }
+            }
+            80..=82 => {
+                self.view.s.language = locale::OPTIONS[id - LANG_OPT];
+                self.view.s.language.apply();
+                self.view.notice = self.hint();
+                self.store()?;
             }
             CHIME => {
                 self.view.s.chime = !self.view.s.chime;
@@ -146,7 +165,7 @@ impl App {
                 if let Some(update) = self.offer.take() {
                     self.installing = true;
                     self.view.locked = true;
-                    self.view.update = "Установка…".into();
+                    self.view.update = UpdateState::Downloading;
                     let d = self.dispatch.clone();
                     thread::spawn(move || d.send(Event::Installed(update.install())));
                 } else {
@@ -164,25 +183,35 @@ impl App {
                         d.send(Event::Stopped(result))
                     }));
                     self.view.active = true;
-                    self.view.notice = "Esc   ·   скрыть настройки и продолжить запись".into();
-                    self.window.notify("Запуск записи");
+                    self.view.notice = tr(
+                        "Esc   ·   hide settings and keep recording",
+                        "Esc   ·   скрыть настройки и продолжить запись",
+                    )
+                    .into();
+                    self.window.notify(tr("Starting replay", "Запуск записи"));
                 } else {
                     self.window.show();
-                    self.message("Выберите папку и включите повтор");
+                    self.message(tr(
+                        "Choose a folder, then start replay",
+                        "Выберите папку и включите повтор",
+                    ));
                     self.pick();
                 }
             }
             SAVE if !self.view.saving && !self.view.stopping => {
                 let Some(session) = &self.capture else {
-                    self.message("Сначала включите повтор");
+                    self.message(tr("Start replay first", "Сначала включите повтор"));
                     return Ok(());
                 };
                 if session.stats().is_some_and(|(secs, _)| secs < 0.5) {
-                    self.message("Подождите первый ключевой кадр");
+                    self.message(tr(
+                        "Waiting for the first keyframe",
+                        "Подождите первый ключевой кадр",
+                    ));
                     return Ok(());
                 }
                 self.view.saving = true;
-                self.view.notice = "Сохраняю повтор…".into();
+                self.view.notice = tr("Saving replay…", "Сохраняю повтор…").into();
                 let d = self.dispatch.clone();
                 session.save(self.view.folder.clone().unwrap(), move |out| {
                     d.send(Event::Saved(out))
@@ -216,17 +245,41 @@ impl App {
 
     fn hint(&self) -> String {
         if self.view.shortcut.is_empty() {
-            "Обе клавиши панели заняты. Откройте настройки через трей".into()
+            tr(
+                "Both shortcuts are busy. Open settings from the tray",
+                "Обе клавиши панели заняты. Откройте настройки через трей",
+            )
+            .into()
         } else if !self.view.save_key {
-            "Alt + F10 занято. Используйте кнопку или трей".into()
+            tr(
+                "Alt + F10 is busy. Use Save clip or the tray",
+                "Alt + F10 занято. Используйте кнопку или трей",
+            )
+            .into()
         } else if !self.toggle_key {
-            "Alt + Shift + F10 занято. Включайте кнопкой".into()
+            tr(
+                "Alt + Shift + F10 is busy. Use Start replay",
+                "Alt + Shift + F10 занято. Включайте кнопкой",
+            )
+            .into()
         } else if !self.view.s.disk && config::low_memory(self.view.s.buffer_bytes()) {
-            "Мало свободной RAM. Сократите клип или выберите диск".into()
+            tr(
+                "Low memory. Choose a shorter replay or use disk",
+                "Мало свободной RAM. Сократите клип или выберите диск",
+            )
+            .into()
         } else if self.view.s.fps >= 120 {
-            "Высокий FPS увеличит нагрузку на GPU".into()
+            tr(
+                "High frame rates increase GPU load",
+                "Высокий FPS увеличит нагрузку на GPU",
+            )
+            .into()
         } else {
-            "Alt + Shift + F10   ·   включить или остановить".into()
+            tr(
+                "Alt + Shift + F10   ·   start or stop replay",
+                "Alt + Shift + F10   ·   включить или остановить",
+            )
+            .into()
         }
     }
     fn message(&mut self, msg: &str) {
@@ -249,7 +302,10 @@ impl App {
                 }
                 self.space();
                 result?;
-                self.message("Повтор выключен. Буфер очищен");
+                self.message(tr(
+                    "Replay stopped. Buffer cleared",
+                    "Повтор выключен. Буфер очищен",
+                ));
             }
             Event::Picked(result) => {
                 self.view.picking = false;
@@ -280,17 +336,19 @@ impl App {
                         );
                     }
                 }
-                self.message(&format!("Сохранено   ·   {name}"));
+                self.message(&tr_format!("Saved   ·   {name}", "Сохранено   ·   {name}"));
             }
             Event::Checked(manual, result) => {
                 self.view.locked = false;
-                self.view.update.clear();
+                self.view.update = UpdateState::Idle;
                 match result {
                     Ok(Some(update)) => {
-                        self.view.update = format!("Обновить до {}", update.version);
+                        self.view.update = UpdateState::Offer(update.version.to_string());
                         self.offer = Some(update);
                     }
-                    Ok(None) if manual => self.message("Установлена последняя версия"),
+                    Ok(None) if manual => {
+                        self.message(tr("You’re up to date", "Установлена последняя версия"))
+                    }
                     Err(e) if manual => return Err(e),
                     _ => {}
                 }
@@ -298,11 +356,14 @@ impl App {
             Event::Installed(result) => {
                 self.installing = false;
                 self.view.locked = false;
-                self.view.update.clear();
+                self.view.update = UpdateState::Idle;
                 result?;
                 self.view.locked = true;
-                self.view.update = "Обновлено · перезапустите".into();
-                self.message("Новая версия при следующем запуске");
+                self.view.update = UpdateState::Installed;
+                self.message(tr(
+                    "Update ready. Restart Rust Replay to use it",
+                    "Новая версия при следующем запуске",
+                ));
             }
         }
         Ok(())
@@ -326,12 +387,14 @@ impl App {
 }
 
 fn run() -> Result<()> {
+    let prefs = Preferences::load();
+    prefs.settings.language.apply();
     let Some(window) = Window::create()? else {
         return Ok(());
     };
     let hwnd = window.0;
     let (tx, rx) = mpsc::channel();
-    let prefs = Preferences::load();
+
     let shortcut = unsafe {
         if RegisterHotKey(hwnd, PANEL as i32, MOD_ALT | MOD_NOREPEAT, 0x5a) != 0 {
             "Alt + Z"
@@ -378,12 +441,17 @@ fn run() -> Result<()> {
     app.window.render(&app.view, false);
     if app.view.folder.is_none() || shortcut != "Alt + Z" {
         let next = if app.view.folder.is_none() {
-            " · выберите папку для клипов"
+            tr(
+                " · choose a folder for your clips",
+                " · выберите папку для клипов",
+            )
         } else {
             ""
         };
-        app.window
-            .notify(&format!("Настройки в трее · {shortcut}{next}"));
+        app.window.notify(&tr_format!(
+            "Settings in tray · {shortcut}{next}",
+            "Настройки в трее · {shortcut}{next}"
+        ));
     }
     unsafe {
         let mut msg = MSG::default();

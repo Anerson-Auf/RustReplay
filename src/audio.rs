@@ -1,4 +1,5 @@
 use crate::config::Settings;
+use crate::locale::tr;
 use anyhow::{Context, Result, bail};
 use cpal::{
     Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
@@ -75,7 +76,10 @@ where
         },
         move |error| {
             if error.kind() != cpal::ErrorKind::Xrun {
-                let _ = failure.send(Err(anyhow::anyhow!("Проверьте устройство звука. {error}")));
+                let _ = failure.send(Err(anyhow::anyhow!(tr_format!(
+                    "Check the audio device. {error}",
+                    "Проверьте устройство звука. {error}"
+                ))));
             }
         },
         Some(Duration::from_secs(3)),
@@ -91,13 +95,16 @@ impl Input {
     fn new(mic: bool, failure: Sender<Result<()>>) -> Result<Self> {
         let host = cpal::default_host();
         let (device, config) = if mic {
-            let device = host.default_input_device().context("Микрофон не найден")?;
+            let device = host
+                .default_input_device()
+                .context(tr("No microphone found", "Микрофон не найден"))?;
             let config = device.default_input_config()?;
             (device, config)
         } else {
-            let device = host
-                .default_output_device()
-                .context("Нет устройства воспроизведения")?;
+            let device = host.default_output_device().context(tr(
+                "No playback device found",
+                "Нет устройства воспроизведения",
+            ))?;
             let config = device.default_output_config()?;
             (device, config)
         };
@@ -105,7 +112,10 @@ impl Input {
             SampleFormat::F32 => open::<f32>(device, config.config(), failure),
             SampleFormat::I16 => open::<i16>(device, config.config(), failure),
             SampleFormat::I32 => open::<i32>(device, config.config(), failure),
-            _ => bail!("Выберите стандартный формат звука Windows"),
+            _ => bail!(tr(
+                "Select a standard Windows audio format",
+                "Выберите стандартный формат звука Windows"
+            )),
         }
     }
 }
@@ -125,16 +135,16 @@ impl Audio {
     pub fn prepare(s: Settings, failure: Sender<Result<()>>) -> Result<Self> {
         let mut inputs = vec![];
         if s.sound {
-            inputs.push(
-                Input::new(false, failure.clone())
-                    .context("Проверьте устройство воспроизведения")?,
-            );
+            inputs.push(Input::new(false, failure.clone()).context(tr(
+                "Check your playback device",
+                "Проверьте устройство воспроизведения",
+            ))?);
         }
         if s.mic {
-            inputs.push(
-                Input::new(true, failure)
-                    .context("Проверьте микрофон и доступ к нему в Windows")?,
-            );
+            inputs.push(Input::new(true, failure).context(tr(
+                "Check your microphone and Windows microphone permissions",
+                "Проверьте микрофон и доступ к нему в Windows",
+            ))?);
         }
         Ok(Self(inputs))
     }
@@ -199,9 +209,10 @@ impl Audio {
                 let block: Arc<[u8]> = Arc::from(&data[..]);
                 for sink in &sinks {
                     if sink.try_send(block.clone()).is_err() {
-                        let _ = failure.send(Err(anyhow::anyhow!(
+                        let _ = failure.send(Err(anyhow::anyhow!(tr(
+                            "Audio is falling behind. Lower the frame rate.",
                             "Кодировщик не принимает звук. Снизьте FPS."
-                        )));
+                        ))));
                         return;
                     }
                 }

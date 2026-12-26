@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use anyhow::{Result, ensure};
 use std::{
     collections::VecDeque,
@@ -97,11 +98,14 @@ fn video_pts(packet: &[u8]) -> Result<u64> {
     } else {
         5 + packet[4] as usize
     };
-    ensure!(offset + 14 <= PACKET, "Неполный заголовок PES");
+    ensure!(
+        offset + 14 <= PACKET,
+        tr("Incomplete PES header", "Неполный заголовок PES")
+    );
     let pes = &packet[offset..];
     ensure!(
         pes[..3] == [0, 0, 1] && pes[7] & 128 != 0,
-        "Нет времени кадра"
+        tr("Missing frame timestamp", "Нет времени кадра")
     );
     let p = &pes[9..];
     Ok(((p[0] as u64 & 14) << 29)
@@ -128,9 +132,15 @@ impl Buffer {
 
     pub fn push(&mut self, data: &[u8]) -> Result<()> {
         let (packets, rest) = data.as_chunks::<PACKET>();
-        ensure!(rest.is_empty(), "Оборванный пакет MPEG-TS");
+        ensure!(
+            rest.is_empty(),
+            tr("Incomplete MPEG-TS packet", "Оборванный пакет MPEG-TS")
+        );
         for p in packets {
-            ensure!(p[0] == 0x47, "Неверная сигнатура MPEG-TS");
+            ensure!(
+                p[0] == 0x47,
+                tr("Invalid MPEG-TS signature", "Неверная сигнатура MPEG-TS")
+            );
             let pid = u16::from_be_bytes([p[1], p[2]]) & 0x1fff;
             if pid == 0 || pid == 4096 {
                 self.tables[usize::from(pid != 0)].copy_from_slice(p);
@@ -161,7 +171,10 @@ impl Buffer {
                 group.data.open().extend_from_slice(p);
                 self.bytes += PACKET;
                 while self.bytes > self.limit {
-                    ensure!(self.groups.len() > 1, "Ключевые кадры отсутствуют");
+                    ensure!(
+                        self.groups.len() > 1,
+                        tr("No keyframes received", "Ключевые кадры отсутствуют")
+                    );
                     self.evict();
                 }
             }
@@ -188,7 +201,10 @@ impl Buffer {
     pub fn snapshot(&self) -> Result<Clip> {
         ensure!(
             self.stats().0 >= 0.5 && self.tables.iter().all(|t| t[0] == 0x47),
-            "Подождите первый ключевой кадр"
+            tr(
+                "Waiting for the first keyframe",
+                "Подождите первый ключевой кадр"
+            )
         );
         let mut blocks = Vec::with_capacity(self.groups.len() + 1);
         blocks.push(Block::Memory(Arc::new(self.tables.concat())));

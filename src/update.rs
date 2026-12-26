@@ -1,4 +1,5 @@
 use crate::config::executable;
+use crate::locale::tr;
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use serde::Deserialize;
@@ -60,21 +61,32 @@ fn request(path: &str, binary: bool, file: &File) -> Result<()> {
         if let Some(status) = child.try_wait()? {
             ensure!(
                 status.success(),
-                "Проверьте сеть и доступ через gh auth login"
+                tr(
+                    "Check your connection and sign in with gh auth login",
+                    "Проверьте сеть и доступ через gh auth login"
+                )
             );
             return Ok(());
         }
         if start.elapsed() > Duration::from_secs(60) || file.metadata()?.len() > 32 * 1024 * 1024 {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Загрузка прервана. Попробуйте позже")
+            bail!(tr(
+                "Download interrupted. Try again later",
+                "Загрузка прервана. Попробуйте позже"
+            ))
         }
         thread::sleep(Duration::from_millis(100));
     }
 }
 
 fn select(release: Release) -> Result<Option<Update>> {
-    let version = Version::parse(release.tag_name.strip_prefix('v').context("Неверный тег")?)?;
+    let version = Version::parse(
+        release
+            .tag_name
+            .strip_prefix('v')
+            .context(tr("Invalid release tag", "Неверный тег"))?,
+    )?;
     if version <= Version::parse(VERSION)? || !version.pre.is_empty() || !version.build.is_empty() {
         return Ok(None);
     }
@@ -82,13 +94,19 @@ fn select(release: Release) -> Result<Option<Update>> {
         .assets
         .into_iter()
         .find(|a| a.name == format!("RustReplay-{version}-windows-x64.exe"))
-        .context("Нет обновления для Windows x64")?;
-    let digest = asset.digest.context("Нет контрольной суммы GitHub")?;
+        .context(tr(
+            "No Windows x64 update available",
+            "Нет обновления для Windows x64",
+        ))?;
+    let digest = asset.digest.context(tr(
+        "Missing GitHub checksum",
+        "Нет контрольной суммы GitHub",
+    ))?;
     ensure!(
         (1..=32 * 1024 * 1024).contains(&asset.size)
             && digest.starts_with("sha256:")
             && digest.len() == 71,
-        "Некорректные данные обновления"
+        tr("Invalid update metadata", "Некорректные данные обновления")
     );
     Ok(Some(Update {
         version,
@@ -111,7 +129,7 @@ impl Update {
             data.starts_with(b"MZ")
                 && data.len() as u64 == self.size
                 && format!("sha256:{:x}", Sha256::digest(data)) == self.digest,
-            "Файл обновления повреждён"
+            tr("The update file is damaged", "Файл обновления повреждён")
         );
         Ok(())
     }

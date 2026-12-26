@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::{
     audio::Audio,
     buffer::{Buffer, Clip, PACKET},
@@ -40,7 +41,7 @@ impl Session {
         thread::spawn(move || {
             done(
                 rings
-                    .context("Захват уже завершён")
+                    .context(tr("Capture has already stopped", "Захват уже завершён"))
                     .and_then(|r| save_batch(&r, &dir)),
             )
         });
@@ -61,13 +62,19 @@ fn save_batch(rings: &[Ring], dir: &Path) -> Result<String> {
     for (i, clip) in clips.into_iter().enumerate() {
         save(clip, dir, &format!("{name} - {}", i + 1)).with_context(|| {
             if i == 0 {
-                "Не удалось сохранить первый экран"
+                tr(
+                    "Could not save the first display",
+                    "Не удалось сохранить первый экран",
+                )
             } else {
-                "Первый клип сохранён. Второй сохранить не удалось"
+                tr(
+                    "First clip saved. Could not save the second clip",
+                    "Первый клип сохранён. Второй сохранить не удалось",
+                )
             }
         })?;
     }
-    Ok(format!("2 клипа · {name}"))
+    Ok(tr_format!("2 clips · {name}", "2 клипа · {name}"))
 }
 
 fn ffmpeg() -> Result<Command> {
@@ -172,7 +179,7 @@ fn ingest(mut input: impl Read, ring: &Mutex<Buffer>) -> Result<()> {
         ring.lock().unwrap().push(&data[..end - offset])?;
         data.copy_within(end - offset..end, 0);
     }
-    ensure!(offset == 0, "Поток оборвался");
+    ensure!(offset == 0, tr("Stream interrupted", "Поток оборвался"));
     Ok(())
 }
 
@@ -232,10 +239,20 @@ fn start_process(
         first
     });
     let reader = thread::spawn(move || {
-        let result = ingest(stdout, &ring)
-            .and_then(|_| bail!("Захват прерван. Проверьте драйвер и кодировщик"));
-        let _ = signal
-            .send(result.with_context(|| format!("Экран {} · {}", output + 1, s.encoder.label())));
+        let result = ingest(stdout, &ring).and_then(|_| {
+            bail!(tr(
+                "Capture stopped. Check your driver and encoder",
+                "Захват прерван. Проверьте драйвер и кодировщик"
+            ))
+        });
+        let _ = signal.send(result.with_context(|| {
+            tr_format!(
+                "Display {} · {}",
+                "Экран {} · {}",
+                output + 1,
+                s.encoder.label()
+            )
+        }));
     });
     Ok(Process {
         child,
@@ -253,7 +270,10 @@ fn run(
 ) -> Result<()> {
     config::check_space(dir, s.disk_bytes())?;
     if s.disk {
-        tempfile::tempfile_in(dir).context("Не удалось создать буфер в выбранной папке")?;
+        tempfile::tempfile_in(dir).context(tr(
+            "Could not create the buffer in the selected folder",
+            "Не удалось создать буфер в выбранной папке",
+        ))?;
     }
     let audio = s
         .audio()
@@ -360,8 +380,11 @@ fn save(clip: Clip, dir: &Path, name: &str) -> Result<PathBuf> {
     let written = writer.join().unwrap();
     ensure!(
         out.status.success(),
-        "Не удалось сохранить MP4. {}",
-        String::from_utf8_lossy(&out.stderr)
+        tr_format!(
+            "Could not save MP4. {}",
+            "Не удалось сохранить MP4. {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
     );
     written?;
     tmp.persist_noclobber(&path)?;
