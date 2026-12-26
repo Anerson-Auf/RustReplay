@@ -32,7 +32,7 @@ pub fn label(page: usize, i: usize) -> &'static str {
             tr("Bitrate · Mbps", "Битрейт · Мбит/с"),
             tr("Capture target", "Что записывать"),
             tr("Game profile", "Профиль игры"),
-            tr("Auto replay on launch", "Запись при запуске"),
+            tr("Auto record games", "Автозапись игр"),
             tr("Recording mode", "Режим записи"),
             tr("Saved profiles", "Профили игр"),
         ][i],
@@ -56,7 +56,7 @@ pub fn label(page: usize, i: usize) -> &'static str {
             tr("Last minute", "Последняя минута"),
             tr("Last 5 minutes", "Последние 5 минут"),
             "Push-to-talk",
-            tr("Start with Windows", "Запуск с Windows"),
+            tr("Panel settings", "Настройки панели"),
             tr("Panel and toast", "Панель и уведомления"),
             tr("Save sound", "Сигнал сохранения"),
         ][i],
@@ -149,7 +149,6 @@ pub fn value(v: &View, i: usize) -> String {
             }
         }
         (3, 6) => Binding(0, s.talk_key).label(),
-        (3, 7) => flag(o.startup),
         (3, 8) => corners()[o.corner.min(3) as usize].into(),
         (3, 9) => flag(s.chime),
         (4, 0) => v
@@ -377,10 +376,6 @@ impl App {
             (3, 0..=6) => {
                 self.view.binding = Some(i);
                 return Ok(());
-            }
-            (3, 7) => {
-                keys::startup(!o.startup)?;
-                o.startup = !o.startup;
             }
             (3, 8) => {
                 if let Some(j) = menu(&corners().map(str::to_string)) {

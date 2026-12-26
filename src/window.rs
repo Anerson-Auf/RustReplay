@@ -60,6 +60,7 @@ pub const RATE: usize = 50;
 pub const FRAMES: usize = 60;
 pub const GPU: usize = 70;
 pub const LANGUAGE: usize = 38;
+pub const STARTUP: usize = 39;
 pub const LANG_OPT: usize = 80;
 
 #[derive(Default, Clone)]
@@ -94,6 +95,7 @@ pub struct View {
     pub stopping: bool,
     pub picking: bool,
     pub shortcut: String,
+    pub startup: bool,
     pub page: usize,
     pub options: config::Options,
     pub binding: Option<usize>,
@@ -376,6 +378,18 @@ impl Canvas {
         self.fill(rect(18, 486, 448, 1), 0x31343c, 0x31343c, 0);
         if v.page != 0 {
             for i in 0..10 {
+                if v.page == 3 && i == 7 {
+                    self.label(
+                        rect(21, 356, 180, 34),
+                        controls::label(3, 7),
+                        13,
+                        MUTED,
+                        600,
+                        DT_LEFT,
+                    );
+                    self.fill(rect(214, 373, 252, 1), 0x31343c, 0x31343c, 0);
+                    continue;
+                }
                 self.label(
                     rect(21, 62 + i as i32 * 42, 190, 34),
                     controls::label(v.page, i),
@@ -539,15 +553,48 @@ impl Canvas {
                 MUTED,
             ),
         };
-        self.label(rect(20, 452, 285, 23), &space, 13, color, 400, DT_LEFT);
-        self.label(
-            rect(305, 452, 159, 23),
-            &v.shortcut,
-            13,
-            MUTED,
-            400,
-            DT_RIGHT,
-        );
+        let detail = if v.shortcut.is_empty() || color == ORANGE {
+            space
+        } else {
+            format!("{space}   ·   {}", v.shortcut)
+        };
+        self.label(rect(20, 453, 250, 30), &detail, 13, color, 400, DT_LEFT);
+    }
+
+    fn startup(&self, hwnd: HWND) {
+        unsafe {
+            let checked = SendMessageW(hwnd, BM_GETCHECK, 0, 0) != 0;
+            let focused = GetFocus() == hwnd;
+            let hot = HOVER.get() == STARTUP;
+            let pressed = SendMessageW(hwnd, BM_GETSTATE, 0, 0) as u32 & BST_PUSHED != 0;
+            let bg = if pressed {
+                0x46312a
+            } else if hot {
+                0x24272f
+            } else {
+                BG
+            };
+            self.fill(rect(0, 0, 190, 30), BG, BG, 0);
+            self.fill(rect(0, 0, 190, 30), bg, if focused { TEXT } else { bg }, 6);
+            let mark = if checked { ORANGE } else { bg };
+            self.fill(
+                rect(8, 7, 16, 16),
+                mark,
+                if checked || hot { ORANGE } else { MUTED },
+                4,
+            );
+            if checked {
+                self.label(rect(8, 5, 16, 19), "✓", 14, BG, 750, DT_CENTER);
+            }
+            self.label(
+                rect(31, 0, 157, 30),
+                startup_label(),
+                14,
+                TEXT,
+                500,
+                DT_LEFT,
+            );
+        }
     }
 
     fn button(&self, b: &DRAWITEMSTRUCT, v: &View) {
@@ -640,6 +687,9 @@ impl Canvas {
     }
 }
 
+fn startup_label() -> &'static str {
+    tr("Start with Windows", "Запускать с Windows")
+}
 fn caption(id: usize, v: &View) -> String {
     let flag = |name: &str, on: bool| format!("{}  {name}", if on { "✓" } else { "−" });
     match id {
@@ -694,6 +744,7 @@ fn caption(id: usize, v: &View) -> String {
             |p| tr_format!("Change   ·   {}", "Изменить   ·   {}", p.display()),
         ),
         HIDE => "Esc".into(),
+        STARTUP => startup_label().into(),
         CHIME => flag(tr("Chime", "Сигнал"), v.s.chime),
         SOUND => flag(
             if v.s.game_audio {
@@ -763,6 +814,7 @@ fn button_rect(id: usize) -> RECT {
         ROW..=LAST => rect(214, 62 + (id - ROW) as i32 * 42, 252, 34),
         TOGGLE => rect(18, 501, 204, 39),
         SAVE => rect(231, 501, 235, 39),
+        STARTUP => rect(276, 453, 190, 30),
         FOLDER => rect(384, 418, 82, 32),
         PICK => rect(18, 418, 360, 32),
         UPDATE => rect(177, 11, 153, 32),
@@ -782,10 +834,10 @@ fn button_rect(id: usize) -> RECT {
         _ => unreachable!(),
     }
 }
-const BUTTONS: [usize; 44] = [
+const BUTTONS: [usize; 45] = [
     100, 101, 102, 103, 104, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, TOGGLE, SAVE,
     OUTPUT, ENCODER, 40, 41, 42, 43, 44, 45, 60, 61, 62, 63, 50, 51, 52, 53, RAM, DISK, SOUND, MIC,
-    CURSOR, CHIME, PICK, FOLDER, UPDATE, LANGUAGE, HIDE,
+    CURSOR, CHIME, PICK, FOLDER, STARTUP, UPDATE, LANGUAGE, HIDE,
 ];
 
 unsafe extern "system" fn button_proc(
@@ -797,6 +849,28 @@ unsafe extern "system" fn button_proc(
     _: usize,
 ) -> isize {
     unsafe {
+        if id == STARTUP {
+            match msg {
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let dc = BeginPaint(hwnd, &mut ps);
+                    buffered(dc, &ps.rcPaint, |c| c.startup(hwnd));
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
+                WM_PRINTCLIENT => {
+                    Canvas(wp as HDC).startup(hwnd);
+                    return 0;
+                }
+                WM_ERASEBKGND => return 1,
+                WM_SETFOCUS | WM_KILLFOCUS | BM_SETCHECK | BM_SETSTATE | WM_SETTEXT => {
+                    let result = DefSubclassProc(hwnd, msg, wp, lp);
+                    InvalidateRect(hwnd, null(), 0);
+                    return result;
+                }
+                _ => {}
+            }
+        }
         if id == TRACK && VIEW.with_borrow(|v| v.page == 4) {
             match msg {
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE | WM_LBUTTONUP => {
@@ -1335,7 +1409,14 @@ impl Window {
                     0,
                     w!("BUTTON"),
                     null(),
-                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+                    WS_VISIBLE
+                        | WS_CHILD
+                        | WS_TABSTOP
+                        | if id == STARTUP {
+                            BS_CHECKBOX as u32
+                        } else {
+                            BS_OWNERDRAW as u32
+                        },
                     b.left,
                     b.top,
                     b.right - b.left,
@@ -1463,7 +1544,7 @@ impl Window {
                     let visible = match id {
                         100..=104 | HIDE | UPDATE | LANGUAGE => true,
                         TOGGLE | SAVE => v.page != 4,
-                        ROW..=LAST => v.page != 0,
+                        ROW..=LAST => v.page != 0 && !(v.page == 3 && id == ROW + 7),
                         _ => v.page == 0,
                     };
                     if (GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE != 0) != visible {
@@ -1483,11 +1564,14 @@ impl Window {
                         UPDATE => !v.locked && !v.tools_busy,
                         TOGGLE => !v.stopping && !v.tools_busy,
                         FOLDER => v.folder.is_some(),
-                        HIDE | CHIME | LANGUAGE => true,
+                        HIDE | CHIME | LANGUAGE | STARTUP => true,
                         RAM | DISK | 40..=45 if v.s.continuous => false,
                         _ => !v.active && !v.picking && !v.restarting,
                     };
                     EnableWindow(child, enabled.into());
+                    if id == STARTUP && (old.startup != v.startup || old.page != v.page) {
+                        SendMessageW(child, BM_SETCHECK, v.startup as usize, 0);
+                    }
                     let label = caption(id, v);
                     if id == TRACK && v.page == 4 {
                         InvalidateRect(child, null(), 0);

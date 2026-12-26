@@ -316,6 +316,7 @@ impl App {
                 if id == PANEL && self.window.visible() {
                     self.window.hide();
                 } else {
+                    self.view.startup = keys::startup_enabled();
                     self.window.show();
                     self.space();
                     if self.needs_tools {
@@ -349,6 +350,19 @@ impl App {
                     self.hint()
                 };
                 self.store()?;
+            }
+            STARTUP => {
+                keys::startup(!self.view.startup)?;
+                self.view.startup = keys::startup_enabled();
+                self.view.notice = if self.view.startup {
+                    tr(
+                        "Rust Replay will start in the tray when you sign in",
+                        "При входе в Windows Rust Replay запустится в трее",
+                    )
+                } else {
+                    tr("Start with Windows is off", "Автозапуск с Windows выключен")
+                }
+                .into();
             }
             CHIME => {
                 self.view.s.chime = !self.view.s.chime;
@@ -737,6 +751,7 @@ fn run() -> Result<()> {
         },
         view: View {
             s: prefs.settings,
+            startup: keys::startup_enabled(),
             folder: prefs.directory,
             registered,
             options: prefs.options,

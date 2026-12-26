@@ -25,7 +25,6 @@ pub struct Options {
     pub exclude: Option<PathBuf>,
     pub profiles: std::collections::BTreeMap<PathBuf, Settings>,
     pub automatic: bool,
-    pub startup: bool,
     pub corner: u8,
     pub quota: u64,
     pub bindings: crate::keys::Bindings,

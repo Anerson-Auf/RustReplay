@@ -93,40 +93,57 @@ impl Bindings {
     }
 }
 
-pub fn startup(enabled: bool) -> Result<()> {
+fn run_key() -> windows_sys::core::PCWSTR {
+    if cfg!(debug_assertions) && std::env::var_os("RUST_REPLAY_UI_TEST").is_some() {
+        return w!("Software\\RustReplay.Debug.2\\TestRun");
+    }
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+}
+
+fn startup_command() -> Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
     let exe = std::env::current_exe()?;
-    let value: Vec<u16> = format!("\"{}\"", exe.display())
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    Ok(std::iter::once(b'"' as u16)
+        .chain(exe.as_os_str().encode_wide())
+        .chain([b'"' as u16, 0])
+        .collect())
+}
+
+pub fn startup_enabled() -> bool {
+    let Ok(expected) = startup_command() else {
+        return false;
+    };
+    let mut value = vec![0u16; expected.len()];
+    let mut bytes = (value.len() * 2) as u32;
     let status = unsafe {
-        let mut key = std::ptr::null_mut();
-        let err = RegOpenKeyExW(
+        RegGetValueW(
             HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            0,
-            KEY_SET_VALUE,
-            &mut key,
-        );
-        ensure!(
-            err == 0,
-            "{}",
-            std::io::Error::from_raw_os_error(err as i32)
-        );
-        let code = if enabled {
-            RegSetValueExW(
-                key,
+            run_key(),
+            w!("Rust Replay"),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    status == 0 && value == expected
+}
+
+pub fn startup(enabled: bool) -> Result<()> {
+    let value = startup_command()?;
+    let status = unsafe {
+        if enabled {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                run_key(),
                 w!("Rust Replay"),
-                0,
                 REG_SZ,
                 value.as_ptr().cast(),
                 (value.len() * 2) as u32,
             )
         } else {
-            RegDeleteValueW(key, w!("Rust Replay"))
-        };
-        RegCloseKey(key);
-        code
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, run_key(), w!("Rust Replay"))
+        }
     };
     ensure!(
         status == 0 || (!enabled && status == 2),
@@ -134,4 +151,17 @@ pub fn startup(enabled: bool) -> Result<()> {
         std::io::Error::from_raw_os_error(status as i32)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn startup_quotes_the_executable_without_recording_arguments() {
+        let command = super::startup_command().unwrap();
+        assert_eq!(command.last(), Some(&0));
+        assert_eq!(
+            String::from_utf16(&command[..command.len() - 1]).unwrap(),
+            format!("\"{}\"", std::env::current_exe().unwrap().display())
+        );
+    }
 }
