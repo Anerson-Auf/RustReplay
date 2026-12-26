@@ -106,6 +106,19 @@ pub struct Settings {
     pub both: bool,
     pub mic: bool,
     pub chime: bool,
+    pub game_audio: bool,
+    pub discord: bool,
+    pub split: bool,
+    pub noise: bool,
+    pub ptt: bool,
+    pub talk_key: u32,
+    pub levels: [u16; 3],
+    #[serde(skip)]
+    pub game_pid: u32,
+    #[serde(skip)]
+    pub discord_pid: u32,
+    #[serde(skip)]
+    pub exclude_pid: u32,
     pub encoder: Encoder,
     pub codec: Codec,
     pub adaptive: bool,
@@ -133,6 +146,16 @@ impl Default for Settings {
             both: false,
             mic: false,
             chime: true,
+            game_audio: false,
+            discord: false,
+            split: false,
+            noise: false,
+            ptt: false,
+            talk_key: 0x56,
+            levels: [100; 3],
+            game_pid: 0,
+            discord_pid: 0,
+            exclude_pid: 0,
             encoder: Encoder::Auto,
             fps: 30,
             mbps: 8,
@@ -145,7 +168,21 @@ impl Default for Settings {
 
 impl Settings {
     pub fn audio(self) -> bool {
-        self.sound || self.mic
+        self.sound || self.mic || self.discord
+    }
+    pub fn sources(self) -> impl Iterator<Item = usize> {
+        [self.sound, self.discord, self.mic]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, on)| on.then_some(i))
+    }
+    pub fn tracks(self) -> u64 {
+        let n = self.sources().count() as u64;
+        if self.split && n > 1 {
+            1 + n
+        } else {
+            u64::from(self.audio())
+        }
     }
     pub fn screens(self) -> Vec<u32> {
         if self.both {
@@ -155,7 +192,7 @@ impl Settings {
         }
     }
     pub fn clip_bytes(self) -> u64 {
-        let bps = self.mbps as u64 * 1_000_000 + u64::from(self.audio()) * 160_000;
+        let bps = self.mbps as u64 * 1_000_000 + self.tracks() * 160_000;
         bps * self.seconds as u64 / 8 * if self.both { 2 } else { 1 }
     }
     pub fn buffer_bytes(self) -> u64 {
@@ -199,6 +236,8 @@ impl Preferences {
                     && (1..=240).contains(&s.fps)
                     && (1..=150).contains(&s.mbps)
                     && [0, 720, 1080, 1440, 2160].contains(&s.height)
+                    && s.levels.iter().all(|l| *l <= 200)
+                    && (1..=254).contains(&s.talk_key)
                     && s.output < 4
             })
             .unwrap_or_default()

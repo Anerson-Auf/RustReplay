@@ -108,25 +108,12 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
         "-filter_complex_threads",
         "1",
         "-filter_complex",
-        &format!("{source}[v]"),
+        &format!("{source}[v]{}", Audio::filters(s)),
         "-map",
         "[v]",
     ]);
     if s.audio() {
-        cmd.args([
-            "-map",
-            "0:a",
-            "-c:a",
-            "aac",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
-            "-b:a",
-            "160k",
-            "-threads:a",
-            "1",
-        ]);
+        Audio::map(cmd, s);
     }
     cmd.args(["-c:v", &s.codec.encoder(s.encoder)]);
     if s.encoder == Encoder::Intel {
@@ -254,7 +241,7 @@ fn start_process(
     let mut cmd = ffmpeg()?;
     if s.audio() {
         cmd.stdin(Stdio::piped());
-        Audio::configure(&mut cmd);
+        Audio::configure(&mut cmd, s);
     } else {
         cmd.stdin(Stdio::null());
     }
@@ -422,6 +409,76 @@ fn save(clip: Clip, dir: &Path, name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn game_uses_only_the_selected_window() {
+        let s = Settings {
+            hwnd: 8765,
+            height: 720,
+            encoder: Encoder::Nvidia,
+            ..Default::default()
+        };
+        let filter = source(0, s);
+        assert!(filter.contains("gfxcapture=hwnd=8765:"));
+        assert!(!filter.contains("hwdownload") && !filter.contains("monitor_idx"));
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and NVIDIA NVENC"]
+    fn separate_tracks() -> Result<()> {
+        let s = Settings {
+            sound: true,
+            mic: true,
+            discord: true,
+            game_audio: true,
+            split: true,
+            noise: true,
+            ..Default::default()
+        };
+        let mut cmd = ffmpeg()?;
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.1*sin(440*2*PI*t)|0|0.1*sin(880*2*PI*t)|0|0.1*sin(1760*2*PI*t)|0:s=48000",
+            "-t",
+            "3.45",
+        ]);
+        encode(&mut cmd, s, "testsrc2=size=320x180:rate=30");
+        let out = cmd.output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ring = Mutex::new(Buffer::new(2, 8_000_000, None));
+        ingest(&out.stdout[..], &ring)?;
+        let dir = tempfile::tempdir()?;
+        let path = save(
+            ring.into_inner().unwrap().snapshot(2)?,
+            dir.path(),
+            "tracks",
+        )?;
+        let probe = Command::new(config::executable("ffprobe.exe")?)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=duration:stream_tags=handler_name",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()?;
+        let data: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        println!("{data}");
+        for (i, name) in ["Mix", "Game", "Discord", "Microphone"].iter().enumerate() {
+            assert_eq!(data["streams"][i]["tags"]["handler_name"], *name);
+        }
+        Ok(())
+    }
+
     #[test]
     fn amd_uses_its_own_encoder_and_nv12() {
         let s = Settings {

@@ -47,7 +47,7 @@ impl Resampler {
 }
 
 struct Input {
-    _stream: Stream,
+    _stream: Option<Stream>,
     queue: Queue,
 }
 
@@ -86,7 +86,7 @@ where
     )?;
     stream.play()?;
     Ok(Input {
-        _stream: stream,
+        _stream: Some(stream),
         queue,
     })
 }
@@ -129,16 +129,103 @@ fn mix(queue: &mut VecDeque<Frame>, target: &mut [Frame], gain: f32) {
     }
 }
 
-pub struct Audio(Vec<Input>);
+impl Input {
+    fn process(pid: u32, include: bool, failure: Sender<Result<()>>) -> Result<Self> {
+        anyhow::ensure!(
+            pid != 0,
+            tr("Audio source unavailable", "Источник звука недоступен")
+        );
+        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(CAPACITY)));
+        let weak = Arc::downgrade(&queue);
+        let (ready, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                use wasapi::*;
+                initialize_mta().ok()?;
+                let format = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
+                let mut client = AudioClient::new_application_loopback_client(pid, include)?;
+                client.initialize_client(
+                    &format,
+                    Direction::Capture,
+                    StreamMode::EventsShared {
+                        autoconvert: true,
+                        buffer_duration_hns: 0,
+                    },
+                    None,
+                )?;
+                let event = client.set_get_eventhandle()?;
+                let input = client.get_audiocaptureclient()?;
+                client.start_stream()?;
+                ready.send(Ok(()))?;
+                let mut data = vec![0u8; CAPACITY * 8];
+                while weak.strong_count() > 0 {
+                    if event.wait_for_event(100).is_err() {
+                        continue;
+                    }
+                    while input.get_next_packet_size()?.unwrap_or(0) > 0 {
+                        let Some(queue) = weak.upgrade() else {
+                            break;
+                        };
+                        let (n, _) = input.read_from_device(&mut data)?;
+                        if n == 0 {
+                            break;
+                        }
+                        let mut q = queue.lock().unwrap();
+                        for frame in data[..n as usize * 8].as_chunks::<8>().0 {
+                            if q.len() == CAPACITY {
+                                q.pop_front();
+                            }
+                            q.push_back([
+                                f32::from_le_bytes(frame[..4].try_into()?),
+                                f32::from_le_bytes(frame[4..].try_into()?),
+                            ]);
+                        }
+                    }
+                }
+                client.stop_stream()?;
+                Ok(())
+            })();
+            if let Err(e) = result {
+                let message = tr_format!("App audio failed. {e}", "Нет звука приложения. {e}");
+                let _ = ready.send(Err(anyhow::anyhow!(message.clone())));
+                let _ = failure.send(Err(anyhow::anyhow!(message)));
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(5))??;
+        Ok(Self {
+            queue,
+            _stream: None,
+        })
+    }
+}
+
+pub struct Audio(Vec<Input>, Settings);
 
 impl Audio {
     pub fn prepare(s: Settings, failure: Sender<Result<()>>) -> Result<Self> {
         let mut inputs = vec![];
         if s.sound {
-            inputs.push(Input::new(false, failure.clone()).context(tr(
-                "Check your playback device",
-                "Проверьте устройство воспроизведения",
+            let playback = if s.game_audio {
+                Input::process(s.game_pid, true, failure.clone())
+            } else if s.exclude_pid != 0 || s.discord {
+                anyhow::ensure!(
+                    s.exclude_pid == 0 || !s.discord || s.exclude_pid == s.discord_pid,
+                    tr(
+                        "Use game audio to isolate Discord and another app",
+                        "Для изоляции Discord и другого приложения выберите звук игры"
+                    )
+                );
+                Input::process(s.exclude_pid.max(s.discord_pid), false, failure.clone())
+            } else {
+                Input::new(false, failure.clone())
+            };
+            inputs.push(playback.context(tr(
+                "Check playback source",
+                "Проверьте источник воспроизведения",
             ))?);
+        }
+        if s.discord {
+            inputs.push(Input::process(s.discord_pid, true, failure.clone()).context("Discord")?);
         }
         if s.mic {
             inputs.push(Input::new(true, failure).context(tr(
@@ -146,10 +233,10 @@ impl Audio {
                 "Проверьте микрофон и доступ к нему в Windows",
             ))?);
         }
-        Ok(Self(inputs))
+        Ok(Self(inputs, s))
     }
 
-    pub fn configure(cmd: &mut Command) {
+    pub fn configure(cmd: &mut Command, s: Settings) {
         cmd.args([
             "-probesize",
             "32",
@@ -160,9 +247,76 @@ impl Audio {
             "-ar",
             "48000",
             "-ac",
-            "2",
+            &(s.sources().count() * 2).to_string(),
             "-i",
             "pipe:0",
+        ]);
+    }
+
+    pub fn filters(s: Settings) -> String {
+        let n = s.sources().count();
+        let mut graph = String::new();
+        for (i, id) in s.sources().enumerate() {
+            let l = 2 * i;
+            let r = l + 1;
+            graph.push_str(&format!(";[0:a]pan=stereo|c0=c{l}|c1=c{r}"));
+            if id == 2 && s.noise {
+                graph.push_str(",afftdn=nr=12:nf=-40:tn=1");
+            }
+            if s.tracks() > 1 {
+                graph.push_str(&format!(",asplit=2[solo{i}]"));
+            }
+            graph.push_str(&format!("[a{i}]"));
+        }
+        if n > 1 {
+            graph.push(';');
+            for i in 0..n {
+                graph.push_str(&format!("[a{i}]"));
+            }
+            graph.push_str(&format!(
+                "amix=inputs={n}:normalize=0,volume={}[mix]",
+                1. / (n as f32).sqrt()
+            ));
+        }
+        graph
+    }
+
+    pub fn map(cmd: &mut Command, s: Settings) {
+        cmd.args([
+            "-map",
+            if s.sources().count() == 1 {
+                "[a0]"
+            } else {
+                "[mix]"
+            },
+        ]);
+        if s.tracks() > 1 {
+            cmd.args(["-metadata:s:a:0", "handler_name=Mix"]);
+            for (i, id) in s.sources().enumerate() {
+                let name = [
+                    if s.game_audio { "Game" } else { "System" },
+                    "Discord",
+                    "Microphone",
+                ][id];
+                cmd.args([
+                    "-map",
+                    &format!("[solo{i}]"),
+                    &format!("-metadata:s:a:{}", i + 1),
+                    &format!("handler_name={name}"),
+                ]);
+            }
+        }
+        cmd.args([
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-b:a",
+            "160k",
+            "-threads:a",
+            "1",
         ]);
     }
 
@@ -186,8 +340,9 @@ impl Audio {
             })
             .collect();
         thread::spawn(move || {
-            let gain = if self.0.len() > 1 { 0.7 } else { 1. };
-            let mut frames = Vec::with_capacity(2_400);
+            let s = self.1;
+            let ids: Vec<_> = s.sources().collect();
+            let mut tracks = vec![Vec::<Frame>::with_capacity(2400); ids.len()];
             let mut data = Vec::with_capacity(9_600);
             let start = Instant::now();
             let mut sent = 0;
@@ -197,14 +352,29 @@ impl Audio {
                 let due = (start.elapsed().as_nanos() * RATE as u128 / 1_000_000_000) as usize;
                 let count = (due - sent).min(CAPACITY);
                 sent += count;
-                frames.clear();
-                frames.resize(count, [0.; 2]);
-                for input in &self.0 {
-                    mix(&mut input.queue.lock().unwrap(), &mut frames, gain)
+                let talk = !s.ptt
+                    || unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                            s.talk_key as i32,
+                        ) < 0
+                    };
+                for ((input, &id), frames) in self.0.iter().zip(&ids).zip(&mut tracks) {
+                    frames.clear();
+                    frames.resize(count, [0.; 2]);
+                    let gain = if id == 2 && !talk {
+                        0.
+                    } else {
+                        s.levels[id] as f32 / 100.
+                    };
+                    mix(&mut input.queue.lock().unwrap(), frames, gain);
                 }
                 data.clear();
-                for &sample in frames.iter().flatten() {
-                    data.extend_from_slice(&((sample * 32767.) as i16).to_le_bytes());
+                for i in 0..count {
+                    for frames in &tracks {
+                        for sample in frames[i] {
+                            data.extend_from_slice(&((sample * 32767.) as i16).to_le_bytes());
+                        }
+                    }
                 }
                 let block: Arc<[u8]> = Arc::from(&data[..]);
                 for sink in &sinks {
