@@ -20,6 +20,7 @@ use windows_sys::Win32::System::{SystemInformation::GetLocalTime, Threading::CRE
 
 type Ring = Arc<Mutex<Buffer>>;
 pub struct Session {
+    quota: u64,
     rings: Vec<std::sync::Weak<Mutex<Buffer>>>,
     stop: Sender<Result<()>>,
 }
@@ -48,24 +49,27 @@ impl Session {
         seconds: u32,
         done: impl FnOnce(Result<String>) + Send + 'static,
     ) {
+        let quota = self.quota;
         let rings: Option<Vec<_>> = self.rings.iter().map(|r| r.upgrade()).collect();
         thread::spawn(move || {
             done(
                 rings
                     .context(tr("Capture has already stopped", "Захват уже завершён"))
-                    .and_then(|r| save_batch(&r, &dir, seconds)),
+                    .and_then(|r| save_batch(&r, &dir, seconds, quota)),
             )
         });
     }
 }
 
-fn save_batch(rings: &[Ring], dir: &Path, seconds: u32) -> Result<String> {
+fn save_batch(rings: &[Ring], dir: &Path, seconds: u32, quota: u64) -> Result<String> {
     let name = timestamp();
     let clips: Vec<Clip> = rings
         .iter()
         .map(|r| r.lock().unwrap().snapshot(seconds))
         .collect::<Result<_>>()?;
-    config::check_space(dir, clips.iter().map(Clip::bytes).sum())?;
+    let bytes = clips.iter().map(Clip::bytes).sum::<u64>() + 128 * 1024;
+    config::check_space(dir, bytes + 16 * 1024 * 1024)?;
+    crate::library::check(bytes, crate::library::budget(dir, quota)?)?;
     let duration = clips.iter().map(|c| c.1).fold(f32::MAX, f32::min);
     if clips.len() == 1 {
         save(clips.into_iter().next().unwrap(), dir, &name)?;
@@ -95,7 +99,7 @@ fn save_batch(rings: &[Ring], dir: &Path, seconds: u32) -> Result<String> {
     ))
 }
 
-fn ffmpeg() -> Result<Command> {
+pub fn ffmpeg() -> Result<Command> {
     let mut cmd = Command::new(config::executable("ffmpeg.exe")?);
     cmd.creation_flags(CREATE_NO_WINDOW)
         .args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
@@ -285,8 +289,25 @@ fn run(
     signal: Sender<Result<()>>,
     rx: mpsc::Receiver<Result<()>>,
 ) -> Result<()> {
-    config::check_space(dir, s.disk_bytes())?;
-    if s.disk {
+    crate::tools::check(s.hwnd != 0 || s.height != 0)?;
+    if s.continuous {
+        config::check_space(dir, 64 * 1024 * 1024)?;
+        let budget = crate::library::budget(dir, s.quota)? / rings.len() as u64;
+        let name = timestamp();
+        for (i, ring) in rings.iter().enumerate() {
+            let name = if rings.len() > 1 {
+                format!("{name} - {}", i + 1)
+            } else {
+                name.clone()
+            };
+            ring.lock().unwrap().recording =
+                Some(crate::library::Recording::new(dir, &name, budget)?);
+        }
+    } else {
+        config::check_space(dir, s.disk_bytes())?;
+        crate::library::check(1, crate::library::budget(dir, s.quota)?)?;
+    }
+    if s.disk && !s.continuous {
         tempfile::tempfile_in(dir).context(tr(
             "Could not create the buffer in the selected folder",
             "Не удалось создать буфер в выбранной папке",
@@ -301,6 +322,12 @@ fn run(
         if let Ok(result) = rx.try_recv() {
             return result;
         }
+        if s.hwnd != 0 {
+            ensure!(
+                crate::apps::same_window(s),
+                tr("Game closed", "Игра закрыта")
+            );
+        }
         processes.push(start_process(output, s, ring, signal.clone())?);
     }
     let mixer = audio.map(|audio| {
@@ -312,7 +339,20 @@ fn run(
             signal,
         )
     });
-    let result = rx.recv()?;
+    let result = loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(result) => break result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
+            Err(_) if s.hwnd != 0 && !crate::apps::same_window(s) => break Ok(()),
+            Err(_) if !crate::apps::audio_available(s) => {
+                break Err(anyhow::anyhow!(tr(
+                    "Audio source closed. Check Audio settings.",
+                    "Источник звука закрылся. Проверьте вкладку Звук."
+                )));
+            }
+            Err(_) => {}
+        }
+    };
     for p in &mut processes {
         let _ = p.child.kill();
     }
@@ -333,7 +373,11 @@ fn run(
     result
 }
 
-pub fn start(s: Settings, dir: PathBuf, done: impl FnOnce(Result<()>) + Send + 'static) -> Session {
+pub fn start(
+    s: Settings,
+    dir: PathBuf,
+    done: impl FnOnce(Result<Option<String>>) + Send + 'static,
+) -> Session {
     let (stop, rx) = mpsc::channel();
     let rings: Vec<_> = s
         .screens()
@@ -347,14 +391,44 @@ pub fn start(s: Settings, dir: PathBuf, done: impl FnOnce(Result<()>) + Send + '
         })
         .collect();
     let session = Session {
+        quota: s.quota,
         rings: rings.iter().map(Arc::downgrade).collect(),
         stop: stop.clone(),
     };
-    thread::spawn(move || done(run(s, &dir, rings, stop, rx)));
+    thread::spawn(move || {
+        let result = run(s, &dir, rings.clone(), stop, rx);
+        let mut saved = vec![];
+        if s.continuous {
+            for ring in rings {
+                let mut buffer = ring.lock().unwrap();
+                let (seconds, _) = buffer.stats();
+                if let Some(rec) = buffer.recording.take()
+                    && seconds > 0.
+                {
+                    saved.push(rec.finish().map(|name| {
+                        tr_format!("{name} · {seconds:.1} s", "{name} · {seconds:.1} с")
+                    }));
+                }
+            }
+        }
+        done((|| {
+            let names = saved.into_iter().collect::<Result<Vec<_>>>()?;
+            if !names.is_empty() {
+                let name = names.join(", ");
+                result.with_context(|| {
+                    tr_format!("Recording kept · {name}", "Запись сохранена · {name}")
+                })?;
+                Ok(Some(name))
+            } else {
+                result?;
+                Ok(None)
+            }
+        })())
+    });
     session
 }
 
-fn timestamp() -> String {
+pub fn timestamp() -> String {
     let mut t = Default::default();
     unsafe { GetLocalTime(&mut t) };
     format!(
@@ -409,6 +483,114 @@ fn save(clip: Clip, dir: &Path, name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires an interactive desktop, gfxcapture and NVENC"]
+    fn own_window_record_and_trim() -> Result<()> {
+        use crate::library;
+        use std::{
+            ptr::null_mut,
+            time::{Duration, Instant},
+        };
+        use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
+        crate::tools::check(true)?;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Rust Replay test"),
+                WS_POPUP | WS_VISIBLE,
+                30,
+                30,
+                384,
+                216,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        ensure!(!hwnd.is_null(), "no test window");
+        for continuous in [false, true] {
+            let s = Settings {
+                sound: false,
+                continuous,
+                encoder: Encoder::Nvidia,
+                adaptive: true,
+                game_pid: std::process::id(),
+                hwnd: hwnd as usize,
+                height: 720,
+                cursor: false,
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir()?;
+            let (tx, rx) = mpsc::channel();
+            let start_time = Instant::now();
+            let capture = start(s, dir.path().to_owned(), move |out| {
+                let _ = tx.send(out);
+            });
+            let mut stats = (0., 0);
+            while start_time.elapsed() < Duration::from_secs(7) && stats.0 < 2.8 {
+                let t = start_time.elapsed().as_millis();
+                let text: Vec<u16> = format!("Rust Replay  ·  {t}")
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
+                unsafe {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    SetWindowTextW(hwnd, text.as_ptr());
+                    windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 1);
+                }
+                std::thread::sleep(Duration::from_millis(32));
+                if let Ok(out) = rx.try_recv() {
+                    anyhow::bail!("unexpected stop {:?}", out);
+                }
+                if let Some(value) = capture.stats() {
+                    stats = value;
+                }
+            }
+            println!("continuous={continuous} stats={stats:?}");
+            if !continuous {
+                let (done, saved) = mpsc::channel();
+                capture.save(dir.path().into(), 1, move |result| {
+                    let _ = done.send(result);
+                });
+                let _name = saved.recv_timeout(Duration::from_secs(5))??;
+                let path = library::clips(dir.path())?.remove(0);
+                assert_eq!(library::preview(&path, 0)?.len(), 336 * 188 * 4);
+            }
+            capture.stop();
+            let name = rx.recv_timeout(Duration::from_secs(4))??;
+            assert_eq!(name.is_some(), continuous);
+            assert!(stats.0 > 2.5);
+            if continuous {
+                let path = library::clips(dir.path())?.remove(0);
+                assert_eq!(library::preview(&path, 0)?.len(), 336 * 188 * 4);
+                let trimmed = library::trim(&path, 1, 2, 1)?;
+                assert!(dir.path().join(trimmed).is_file() && path.is_file());
+                assert_eq!(library::clips(dir.path())?.len(), 2);
+            }
+        }
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn library_limit_preserves_the_last_complete_fragment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut file = crate::library::Recording::new(dir.path(), "Replay test", 6)?;
+        file.append(b"hello")?;
+        assert!(file.append(b"world").is_err());
+        let name = file.finish()?;
+        assert_eq!(std::fs::read(dir.path().join(name))?, b"hello");
+        assert_eq!(crate::library::budget(dir.path(), 1)?, 999_999_995);
+        Ok(())
+    }
     #[test]
     fn game_uses_only_the_selected_window() {
         let s = Settings {

@@ -3,12 +3,17 @@
 mod locale;
 use crate::locale::tr;
 
+mod apps;
 mod audio;
 mod buffer;
 mod capture;
 mod config;
+mod controls;
 mod directory;
+mod keys;
+mod library;
 mod mp4;
+mod tools;
 mod update;
 mod window;
 
@@ -22,19 +27,56 @@ use std::{
     thread,
 };
 use window::*;
-use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_SYSTEM};
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows_sys::{
     Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     core::w,
 };
 
+fn confirmation() {
+    static EFFECT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let wav = EFFECT.get_or_init(|| {
+        const RATE: u32 = 24_000;
+        const SAMPLES: u32 = RATE / 5;
+        let mut bytes = Vec::with_capacity(44 + 2 * SAMPLES as usize);
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + SAMPLES * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend([1, 0, 1, 0]);
+        bytes.extend(RATE.to_le_bytes());
+        bytes.extend((RATE * 2).to_le_bytes());
+        bytes.extend([2, 0, 16, 0]);
+        bytes.extend(b"data");
+        bytes.extend((2 * SAMPLES).to_le_bytes());
+        for i in 0..SAMPLES {
+            let t = i as f32 / RATE as f32;
+            let envelope = (t * 250.).min(1.) * (-29. * t).exp();
+            let phase = std::f32::consts::TAU * (900. * t + 700. * t * t);
+            let sample = (envelope * phase.sin() * 8500.) as i16;
+            bytes.extend(sample.to_le_bytes());
+        }
+        bytes
+    });
+    unsafe {
+        PlaySoundW(
+            wav.as_ptr().cast(),
+            null_mut(),
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
+}
+
 enum Event {
-    Stopped(Result<()>),
+    Stopped(Result<Option<String>>),
+    Clips(PathBuf, bool, Result<Vec<PathBuf>>),
+    Preview(PathBuf, u32, Result<Vec<u8>>),
     Picked(Result<Option<PathBuf>>),
     Space(PathBuf, Option<u64>),
     Saved(Result<String>),
     Checked(bool, Result<Option<update::Update>>),
     Installed(Result<()>),
+    Tools(Result<()>),
 }
 
 #[derive(Clone)]
@@ -60,7 +102,12 @@ struct App {
     exiting: bool,
     offer: Option<update::Update>,
     installing: bool,
-    toggle_key: bool,
+    needs_tools: bool,
+    retries: u8,
+
+    sleeping: bool,
+    last_game: Option<u32>,
+    started: std::time::Instant,
 }
 
 impl App {
@@ -85,17 +132,129 @@ impl App {
         Preferences {
             settings: self.view.s,
             directory: self.view.folder.clone(),
+            options: self.view.options.clone(),
         }
         .store()
     }
     fn pick(&mut self) {
-        if self.view.active || self.view.picking {
+        if self.view.active || self.view.picking || self.view.restarting {
             return;
         }
         self.view.picking = true;
         self.window.render(&self.view, false);
         let d = self.dispatch.clone();
         thread::spawn(move || d.send(Event::Picked(directory::choose(d.hwnd))));
+    }
+    fn shortcuts(&mut self) {
+        let v = &mut self.view;
+        v.shortcut = if v.registered[0] {
+            v.options.bindings.0[0].label()
+        } else {
+            String::new()
+        };
+        v.save_key = v.registered[1];
+    }
+    fn start(&mut self) -> Result<()> {
+        let Some(dir) = self.view.folder.clone() else {
+            self.window.show();
+            self.message(tr(
+                "Choose a folder, then start replay",
+                "Выберите папку и включите повтор",
+            ));
+            self.pick();
+            return Ok(());
+        };
+        let mut s = self.view.s;
+        s.encoder = s.encoder.resolve();
+        let o = &self.view.options;
+        s.quota = o.quota;
+        apps::resolve(&mut s, o.game.as_deref(), o.exclude.as_deref())?;
+        if o.game.is_none() {
+            let count = unsafe { GetSystemMetrics(SM_CMONITORS) } as u32;
+            anyhow::ensure!(
+                s.screens().into_iter().all(|i| i < count),
+                tr("Waiting for display", "Ожидание монитора")
+            );
+        }
+        let d = self.dispatch.clone();
+        self.capture = Some(capture::start(s, dir, move |result| {
+            d.send(Event::Stopped(result))
+        }));
+        if s.game_pid != 0 {
+            self.last_game = Some(s.game_pid);
+        }
+        self.view.active = true;
+        self.started = std::time::Instant::now();
+        self.view.notice = tr(
+            "Esc   ·   hide settings and keep recording",
+            "Esc   ·   скрыть настройки и продолжить запись",
+        )
+        .into();
+        self.window.notify(tr("Starting capture", "Запуск записи"));
+        Ok(())
+    }
+
+    fn recover(&mut self) {
+        if self.exiting
+            || self.view.stopping
+            || self.view.picking
+            || self.sleeping
+            || self.installing
+        {
+            return;
+        }
+        if self.capture.is_some() {
+            if self.started.elapsed().as_secs() > 30 {
+                self.retries = 0;
+            }
+            return;
+        }
+        if self.view.restarting {
+            if self.view.options.game.is_none() {
+                let count = unsafe { GetSystemMetrics(SM_CMONITORS) } as u32;
+                if self.view.s.screens().into_iter().any(|i| i >= count) {
+                    return;
+                }
+            }
+            self.view.restarting = false;
+            if let Err(e) = self.start() {
+                self.message(&format!("{e:#}"));
+            }
+        } else if self.view.options.automatic
+            && !self.view.options.profiles.is_empty()
+            && self.view.folder.is_some()
+            && let Some(game) = apps::target(unsafe { GetForegroundWindow() })
+            && Some(game.pid) != self.last_game
+            && let Some(profile) = self.view.options.profiles.get(&game.path).copied()
+        {
+            self.view.entry = None;
+            self.view.binding = None;
+            self.last_game = Some(game.pid);
+            self.view.options.game = Some(game.path);
+            self.view.s = config::Settings {
+                language: self.view.s.language,
+                chime: self.view.s.chime,
+                ..profile
+            };
+            self.retries = 0;
+            if let Err(e) = self.start() {
+                self.message(&format!("{e:#}"));
+            }
+        }
+    }
+
+    fn offer_tools(&mut self) {
+        if self.installing {
+            return;
+        }
+        self.needs_tools = false;
+        if self.window.confirm(tr("Install FFmpeg 9.1 for Rust Replay? Downloads 264 MB from Gyan on GitHub and checks SHA-256. System PATH stays unchanged.","Установить FFmpeg 9.1 для Rust Replay? Загрузка 264 МБ из GitHub Gyan с проверкой SHA-256. Системный PATH останется прежним.")){
+            self.installing=true;
+            self.view.tools_busy=true;
+            self.view.notice=tr("Downloading FFmpeg 9.1…","Загружаю FFmpeg 9.1…").into();
+            let d=self.dispatch.clone();
+            thread::spawn(move||d.send(Event::Tools(tools::install())));
+        }
     }
     fn stop(&mut self) {
         if let Some(session) = &self.capture {
@@ -105,6 +264,10 @@ impl App {
         }
     }
     fn action(&mut self, id: usize) -> Result<()> {
+        if !(controls::NAV..=controls::LAST).contains(&id) {
+            self.view.binding = None;
+            self.view.entry = None;
+        }
         match id {
             EXIT => {
                 if self.view.picking {
@@ -133,6 +296,9 @@ impl App {
                 } else {
                     self.window.show();
                     self.space();
+                    if self.needs_tools {
+                        self.offer_tools();
+                    }
                 }
             }
             HIDE if !self.view.picking => self.window.hide(),
@@ -162,7 +328,7 @@ impl App {
                 self.view.s.chime = !self.view.s.chime;
                 self.store()?;
             }
-            UPDATE if !self.view.locked => {
+            UPDATE if !self.view.locked && !self.installing => {
                 if let Some(update) = self.offer.take() {
                     self.installing = true;
                     self.view.locked = true;
@@ -173,33 +339,28 @@ impl App {
                     self.check(true)
                 }
             }
-            TOGGLE if !self.view.stopping && !self.view.picking => {
-                if self.capture.is_some() {
+            controls::NAV..=controls::LAST if !self.view.picking => return self.edit(id),
+            controls::RESET => {
+                if self.capture.is_some() && !self.view.stopping {
+                    self.view.restarting = true;
                     self.stop();
-                } else if let Some(dir) = self.view.folder.clone() {
-                    let d = self.dispatch.clone();
-                    let mut s = self.view.s;
-                    s.encoder = s.encoder.resolve();
-                    self.capture = Some(capture::start(s, dir, move |result| {
-                        d.send(Event::Stopped(result))
-                    }));
-                    self.view.active = true;
-                    self.view.notice = tr(
-                        "Esc   ·   hide settings and keep recording",
-                        "Esc   ·   скрыть настройки и продолжить запись",
-                    )
-                    .into();
-                    self.window.notify(tr("Starting replay", "Запуск записи"));
-                } else {
-                    self.window.show();
-                    self.message(tr(
-                        "Choose a folder, then start replay",
-                        "Выберите папку и включите повтор",
-                    ));
-                    self.pick();
                 }
             }
-            SAVE if !self.view.saving && !self.view.stopping => {
+            controls::RESUME => self.sleeping = false,
+            TOGGLE if !self.view.stopping && !self.view.picking && !self.installing => {
+                self.retries = 0;
+                if self.view.restarting {
+                    self.view.restarting = false;
+                    self.view.notice = self.hint();
+                } else if self.capture.is_some() {
+                    self.stop();
+                } else {
+                    self.start()?;
+                }
+            }
+            SAVE | 91..=93
+                if !self.view.saving && !self.view.stopping && !self.view.s.continuous =>
+            {
                 let Some(session) = &self.capture else {
                     self.message(tr("Start replay first", "Сначала включите повтор"));
                     return Ok(());
@@ -216,11 +377,15 @@ impl App {
                 let d = self.dispatch.clone();
                 session.save(
                     self.view.folder.clone().unwrap(),
-                    self.view.s.seconds,
+                    if id == SAVE {
+                        self.view.s.seconds
+                    } else {
+                        keys::DURATIONS[id - 91]
+                    },
                     move |out| d.send(Event::Saved(out)),
                 );
             }
-            _ if !self.view.active && !self.view.picking => {
+            _ if !self.view.active && !self.view.picking && !self.view.restarting => {
                 let s = &mut self.view.s;
                 match id {
                     SOUND => s.sound = !s.sound,
@@ -235,10 +400,16 @@ impl App {
                             [Encoder::Auto, Encoder::Nvidia, Encoder::Amd, Encoder::Intel][id - GPU]
                     }
                     20..=23 => {
+                        self.view.options.game = None;
+                        s.game_audio = false;
                         s.output = id as u32 - 20;
                         s.both = false;
                     }
-                    BOTH => s.both = true,
+                    BOTH => {
+                        self.view.options.game = None;
+                        s.game_audio = false;
+                        s.both = true;
+                    }
                     _ => return Ok(()),
                 }
                 self.store()?;
@@ -250,22 +421,10 @@ impl App {
     }
 
     fn hint(&self) -> String {
-        if self.view.shortcut.is_empty() {
+        if self.view.registered[..3].contains(&false) {
             tr(
-                "Both shortcuts are busy. Open settings from the tray",
-                "Обе клавиши панели заняты. Откройте настройки через трей",
-            )
-            .into()
-        } else if !self.view.save_key {
-            tr(
-                "Alt + F10 is busy. Use Save clip or the tray",
-                "Alt + F10 занято. Используйте кнопку или трей",
-            )
-            .into()
-        } else if !self.toggle_key {
-            tr(
-                "Alt + Shift + F10 is busy. Use Start replay",
-                "Alt + Shift + F10 занято. Включайте кнопкой",
+                "Check shortcuts in Controls",
+                "Проверьте сочетания на вкладке Клавиши",
             )
             .into()
         } else if !self.view.s.disk && config::low_memory(self.view.s.buffer_bytes()) {
@@ -281,11 +440,11 @@ impl App {
             )
             .into()
         } else {
-            tr(
-                "Alt + Shift + F10   ·   start or stop replay",
-                "Alt + Shift + F10   ·   включить или остановить",
+            tr_format!(
+                "{}   ·   start or stop",
+                "{}   ·   пуск или остановка",
+                self.view.options.bindings.0[2].label()
             )
-            .into()
         }
     }
     fn message(&mut self, msg: &str) {
@@ -294,24 +453,87 @@ impl App {
     }
     fn event(&mut self, event: Event) -> Result<()> {
         match event {
+            Event::Clips(dir, choose, clips) => {
+                if self.view.page != 4 || self.view.folder.as_ref() != Some(&dir) {
+                    return Ok(());
+                }
+                let paths = clips?;
+                let index = if !choose || paths.is_empty() {
+                    0
+                } else if let Some(i) = self.window.choose(
+                    controls::ROW,
+                    &paths.iter().map(|p| apps::name(p)).collect::<Vec<_>>(),
+                ) {
+                    i
+                } else {
+                    return Ok(());
+                };
+                self.view.gallery = library::Gallery {
+                    file: paths.get(index).cloned(),
+                    index,
+                    items: std::sync::Arc::new(paths),
+                    ..Default::default()
+                };
+                self.preview();
+            }
+            Event::Preview(path, start, result) => {
+                let g = &mut self.view.gallery;
+                if g.file.as_ref() == Some(&path) && g.start == start {
+                    match result {
+                        Ok(data) => g.preview = Some(std::sync::Arc::new(data)),
+                        Err(e) => {
+                            g.preview = None;
+                            self.view.notice = e.to_string();
+                        }
+                    }
+                }
+            }
             Event::Stopped(result) => {
                 self.capture.take();
+                let manual = self.view.stopping;
                 self.view.active = false;
                 self.view.stopping = false;
                 self.view.seconds = 0.;
                 self.view.bytes = 0;
+                self.view.drift = None;
+                self.space();
+                if result.as_ref().is_err_and(|e| e.is::<tools::Missing>()) && !self.exiting {
+                    self.needs_tools = true;
+                    self.view.restarting = false;
+                    self.message(&tools::Missing.to_string());
+                    if self.window.visible() {
+                        self.offer_tools();
+                    }
+                    return Ok(());
+                }
                 if self.exiting {
                     unsafe {
                         PostMessageW(self.window.0, ACTION, EXIT, 0);
                     }
-                    return Ok(());
+                } else if !manual
+                    && result.is_err()
+                    && self.retries < 3
+                    && !self.view.s.continuous
+                    && (self.started.elapsed().as_secs() >= 2 || self.retries > 0)
+                {
+                    self.retries += 1;
+                    self.view.restarting = true;
                 }
-                self.space();
-                result?;
-                self.message(tr(
-                    "Replay stopped. Buffer cleared",
-                    "Повтор выключен. Буфер очищен",
-                ));
+                if self.view.restarting {
+                    if let Ok(Some(name)) = &result {
+                        self.event(Event::Saved(Ok(name.clone())))?;
+                    }
+                    self.view.notice = tr(
+                        "Waiting to restart · press Stop to cancel",
+                        "Ожидание перезапуска · Стоп отменяет",
+                    )
+                    .into();
+                } else {
+                    match result? {
+                        Some(name) => self.event(Event::Saved(Ok(name)))?,
+                        None => self.message(tr("Capture stopped", "Запись остановлена")),
+                    }
+                }
             }
             Event::Picked(result) => {
                 self.view.picking = false;
@@ -334,15 +556,13 @@ impl App {
                 self.space();
                 let name = result?;
                 if self.view.s.chime {
-                    unsafe {
-                        PlaySoundW(
-                            w!("SystemAsterisk"),
-                            null_mut(),
-                            SND_ALIAS | SND_ASYNC | SND_SYSTEM,
-                        );
-                    }
+                    confirmation();
                 }
-                self.message(&tr_format!("Saved   ·   {name}", "Сохранено   ·   {name}"));
+                self.view.notice = tr_format!("Saved   ·   {name}", "Сохранено   ·   {name}");
+                self.window.saved(&name, self.view.options.corner);
+                if self.view.page == 4 {
+                    self.browse(false)?;
+                }
             }
             Event::Checked(manual, result) => {
                 self.view.locked = false;
@@ -358,6 +578,15 @@ impl App {
                     Err(e) if manual => return Err(e),
                     _ => {}
                 }
+            }
+            Event::Tools(result) => {
+                self.installing = false;
+                self.view.tools_busy = false;
+                result?;
+                self.message(tr(
+                    "FFmpeg ready. Start capture when you’re ready.",
+                    "FFmpeg установлен. Можно начать запись.",
+                ));
             }
             Event::Installed(result) => {
                 self.installing = false;
@@ -394,7 +623,7 @@ impl App {
 }
 
 fn run() -> Result<()> {
-    let prefs = Preferences::load();
+    let mut prefs = Preferences::load();
     prefs.settings.language.apply();
     let Some(window) = Window::create()? else {
         return Ok(());
@@ -402,16 +631,14 @@ fn run() -> Result<()> {
     let hwnd = window.0;
     let (tx, rx) = mpsc::channel();
 
-    let shortcut = unsafe {
-        if RegisterHotKey(hwnd, PANEL as i32, MOD_ALT | MOD_NOREPEAT, 0x5a) != 0 {
-            "Alt + Z"
-        } else if RegisterHotKey(hwnd, PANEL as i32, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x5a) != 0
-        {
-            "Alt + Shift + Z"
-        } else {
-            ""
+    let mut registered = prefs.options.bindings.install(hwnd);
+    if !registered[0] && prefs.options.bindings.0[0] == keys::Bindings::default().0[0] {
+        let fallback = keys::Binding(MOD_ALT | MOD_SHIFT, 90);
+        if fallback.register(hwnd, 0) {
+            registered[0] = true;
+            prefs.options.bindings.0[0] = fallback;
         }
-    };
+    }
     let mut app = App {
         window,
         dispatch: Dispatch {
@@ -421,32 +648,30 @@ fn run() -> Result<()> {
         view: View {
             s: prefs.settings,
             folder: prefs.directory,
-            shortcut,
+            registered,
+            options: prefs.options,
             detected: Encoder::Auto.resolve(),
-            save_key: unsafe {
-                RegisterHotKey(hwnd, SAVE as i32, MOD_ALT | MOD_NOREPEAT, VK_F10.into()) != 0
-            },
             ..Default::default()
         },
         capture: None,
         exiting: false,
         offer: None,
         installing: false,
-        toggle_key: unsafe {
-            RegisterHotKey(
-                hwnd,
-                TOGGLE as i32,
-                MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-                VK_F10.into(),
-            ) != 0
-        },
+        needs_tools: false,
+        retries: 0,
+
+        sleeping: false,
+        last_game: None,
+        started: std::time::Instant::now(),
     };
+    app.shortcuts();
+    let shortcut = app.view.shortcut.clone();
     app.view.notice = app.hint();
     if !cfg!(debug_assertions) && config::executable("gh.exe").is_ok() {
         app.check(false);
     }
     app.window.render(&app.view, false);
-    if app.view.folder.is_none() || shortcut != "Alt + Z" {
+    if app.view.folder.is_none() || !registered[0] || shortcut == "Alt + Shift + Z" {
         let next = if app.view.folder.is_none() {
             tr(
                 " · choose a folder for your clips",
@@ -463,6 +688,10 @@ fn run() -> Result<()> {
     unsafe {
         let mut msg = MSG::default();
         let mut ticking = false;
+        let mut watching = app.view.options.automatic;
+        if watching {
+            SetTimer(hwnd, 2, 2000, None);
+        }
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let mut dirty = true;
             match msg.message {
@@ -473,11 +702,25 @@ fn run() -> Result<()> {
                     }
                 }
                 ACTION => {
+                    if msg.wParam == controls::RESET && msg.lParam == 4 {
+                        app.sleeping = true;
+                    }
                     let result = app.action(msg.wParam);
                     app.report(result);
                     if IsWindow(hwnd) == 0 {
                         break;
                     }
+                }
+                WM_TIMER if msg.hwnd == hwnd && msg.wParam == 2 => {
+                    let previous = (app.view.active, app.view.restarting);
+                    app.recover();
+                    dirty = previous != (app.view.active, app.view.restarting);
+                }
+                WM_KEYDOWN | WM_SYSKEYDOWN
+                    if app.view.entry.is_some() || app.view.binding.is_some() =>
+                {
+                    let result = app.input(msg.wParam as u32);
+                    app.report(result);
                 }
                 WM_TIMER if msg.hwnd == hwnd => {
                     app.refresh();
@@ -505,6 +748,17 @@ fn run() -> Result<()> {
             }
             if dirty {
                 app.window.render(&app.view, false);
+            }
+            let watch = app.view.restarting
+                || (!app.view.active && app.view.options.automatic)
+                || (app.view.active && app.retries > 0);
+            if watching != watch {
+                if watch {
+                    SetTimer(hwnd, 2, 2000, None);
+                } else {
+                    KillTimer(hwnd, 2);
+                }
+                watching = watch;
             }
             let visible = app.view.active && app.window.visible();
             if ticking != visible {

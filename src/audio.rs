@@ -395,6 +395,27 @@ impl Audio {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires Windows process loopback"]
+    fn loopback_isolated_to_the_silent_test_process() -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let input = Input::process(std::process::id(), true, tx)?;
+        thread::sleep(Duration::from_millis(150));
+        if let Ok(result) = rx.try_recv() {
+            result?;
+        }
+        assert!(
+            input
+                .queue
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .all(|v| v.abs() < 0.0001)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn mono_and_stereo_share_a_clock() {
         let mut mic = Resampler::default();
         let mut queue = VecDeque::new();

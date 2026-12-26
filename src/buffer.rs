@@ -87,6 +87,7 @@ pub struct Buffer {
     init: Arc<Vec<u8>>,
     end: u64,
     audio: Option<u64>,
+    pub recording: Option<crate::library::Recording>,
 }
 
 impl Buffer {
@@ -101,10 +102,24 @@ impl Buffer {
             init: Arc::default(),
             end: 0,
             audio: None,
+            recording: None,
         }
     }
 
     pub fn push(&mut self, info: Option<Fragment>, bytes: &[u8]) -> Result<()> {
+        if let Some(record) = &mut self.recording {
+            record.append(bytes)?;
+            if let Some(info) = info {
+                if let Some(end) = info.end {
+                    self.end = end;
+                }
+                if info.audio.is_some() {
+                    self.audio = info.audio;
+                }
+                self.bytes = record.len as usize;
+            }
+            return Ok(());
+        }
         let Some(info) = info else {
             self.init = Arc::new(bytes.to_vec());
             return Ok(());
@@ -155,6 +170,9 @@ impl Buffer {
     }
 
     pub fn stats(&self) -> (f32, usize) {
+        if self.recording.is_some() {
+            return (self.end as f32 / CLOCK as f32, self.bytes);
+        }
         let ticks = self
             .groups
             .front()

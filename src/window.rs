@@ -1,7 +1,10 @@
-use crate::locale::tr;
 use crate::{
     config::{self, Encoder, FPS, LENGTHS, RATES, Settings},
     update::VERSION,
+};
+use crate::{
+    controls::{self, LAST, NAV, ROW},
+    locale::tr,
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -61,9 +64,13 @@ pub enum UpdateState {
     Offer(String),
     Installed,
 }
-const CLASS: *const u16 = w!("RustReplay.Native.1");
+const CLASS: *const u16 = if cfg!(debug_assertions) {
+    w!("RustReplay.Debug.2")
+} else {
+    w!("RustReplay.Native.1")
+};
 const WIDTH: i32 = 484;
-const HEIGHT: i32 = 594;
+const HEIGHT: i32 = 634;
 
 const BG: u32 = 0x101115;
 const CARD: u32 = 0x1b1d23;
@@ -79,8 +86,15 @@ pub struct View {
     pub free: Option<u64>,
     pub stopping: bool,
     pub picking: bool,
-    pub shortcut: &'static str,
+    pub shortcut: String,
+    pub page: usize,
+    pub options: config::Options,
+    pub binding: Option<usize>,
+    pub registered: [bool; 6],
+    pub entry: Option<(usize, String)>,
+    pub gallery: crate::library::Gallery,
     pub active: bool,
+    pub restarting: bool,
     pub saving: bool,
     pub seconds: f32,
     pub bytes: usize,
@@ -88,6 +102,7 @@ pub struct View {
     pub notice: String,
     pub update: UpdateState,
     pub locked: bool,
+    pub tools_busy: bool,
     pub save_key: bool,
 }
 
@@ -200,10 +215,75 @@ impl Canvas {
         }
         self.label(rect(57, 9, 130, 36), "Rust Replay", 20, TEXT, 650, DT_LEFT);
         let s = v.s;
+        self.label(rect(20, 546, 444, 34), &v.notice, 13, MUTED, 400, DT_LEFT);
+        self.fill(rect(18, 486, 448, 1), 0x31343c, 0x31343c, 0);
+        if v.page != 0 {
+            for i in 0..10 {
+                self.label(
+                    rect(21, 62 + i as i32 * 42, 190, 34),
+                    controls::label(v.page, i),
+                    14,
+                    TEXT,
+                    500,
+                    DT_LEFT,
+                );
+            }
+            if v.page == 4 {
+                self.fill(rect(18, 105, 448, 158), CARD, CARD, 10);
+                if let Some(data) = &v.gallery.preview {
+                    let mut info = BITMAPINFO::default();
+                    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+                    info.bmiHeader.biWidth = 336;
+                    info.bmiHeader.biHeight = -188;
+                    info.bmiHeader.biPlanes = 1;
+                    info.bmiHeader.biBitCount = 32;
+                    unsafe {
+                        StretchDIBits(
+                            self.0,
+                            px(110),
+                            px(110),
+                            px(264),
+                            px(148),
+                            0,
+                            0,
+                            336,
+                            188,
+                            data.as_ptr().cast(),
+                            &info,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                } else {
+                    self.label(
+                        rect(20, 165, 444, 40),
+                        if v.gallery.file.is_none() {
+                            tr("No clips yet", "Пока нет клипов")
+                        } else {
+                            tr("Preview", "Предпросмотр")
+                        },
+                        16,
+                        MUTED,
+                        500,
+                        DT_CENTER,
+                    );
+                }
+            }
+            return;
+        }
         let (title, dot) = if v.stopping {
             (tr("Stopping…", "Останавливаем…"), ORANGE)
+        } else if v.restarting {
+            (tr("Reconnecting…", "Перезапуск…"), ORANGE)
         } else if !v.active {
-            (tr("Replay off", "Повтор выключен"), 0x969da9)
+            (
+                if s.continuous {
+                    tr("Ready to record", "Готов к записи")
+                } else {
+                    tr("Replay off", "Повтор выключен")
+                },
+                0x969da9,
+            )
         } else if v.bytes == 0 {
             (tr("Starting…", "Запуск захвата…"), ORANGE)
         } else {
@@ -216,7 +296,11 @@ impl Canvas {
         let elapsed = time((v.seconds as u32).min(s.seconds));
         self.label(
             rect(279, 63, 171, 31),
-            &format!("{elapsed} / {}", time(s.seconds)),
+            &if s.continuous {
+                time(v.seconds as u32)
+            } else {
+                format!("{elapsed} / {}", time(s.seconds))
+            },
             17,
             TEXT,
             600,
@@ -246,7 +330,17 @@ impl Canvas {
         };
         self.label(
             rect(34, 94, 416, 24),
-            if v.active { &current } else { &estimate },
+            &if s.continuous {
+                tr_format!(
+                    "Continuous · {} written",
+                    "Непрерывная запись · {}",
+                    config::size(v.bytes as u64)
+                )
+            } else if v.active {
+                current
+            } else {
+                estimate
+            },
             14,
             MUTED,
             400,
@@ -275,7 +369,13 @@ impl Canvas {
                 DT_LEFT,
             );
         }
-        let cost = if s.disk {
+        let cost = if s.continuous {
+            tr_format!(
+                "Disk ≈ {}/h",
+                "Диск ≈ {}/ч",
+                config::size(s.clip_bytes() * 3600 / s.seconds as u64)
+            )
+        } else if s.disk {
             tr_format!(
                 "RAM ≈ {}  ·  Disk ≈ {}  ·  Writes ≈ {}/h",
                 "RAM ≈ {}  ·  Диск ≈ {}  ·  Запись ≈ {}/ч",
@@ -326,14 +426,12 @@ impl Canvas {
         self.label(rect(20, 452, 285, 23), &space, 13, color, 400, DT_LEFT);
         self.label(
             rect(305, 452, 159, 23),
-            v.shortcut,
+            &v.shortcut,
             13,
             MUTED,
             400,
             DT_RIGHT,
         );
-        self.fill(rect(18, 486, 448, 1), 0x31343c, 0x31343c, 0);
-        self.label(rect(20, 546, 444, 34), &v.notice, 13, MUTED, 400, DT_LEFT);
     }
 
     fn button(&self, b: &DRAWITEMSTRUCT, v: &View) {
@@ -343,6 +441,10 @@ impl Canvas {
         let pressed = b.itemState & ODS_SELECTED != 0;
         let disabled = b.itemState & ODS_DISABLED != 0;
         let selected = match id {
+            100..=104 => v.page == id - NAV,
+            ROW..=LAST => {
+                v.binding == Some(id - ROW) || v.entry.as_ref().is_some_and(|(i, _)| *i == id - ROW)
+            }
             40..=45 => v.s.seconds == LENGTHS[id - LENGTH],
             50..=53 => v.s.mbps == RATES[id - RATE],
             60..=63 => v.s.fps == FPS[id - FRAMES],
@@ -417,6 +519,15 @@ impl Canvas {
 fn caption(id: usize, v: &View) -> String {
     let flag = |name: &str, on: bool| format!("{}  {name}", if on { "✓" } else { "−" });
     match id {
+        100..=104 => controls::page(id - NAV).into(),
+        ROW..=LAST => controls::value(v, id - ROW),
+        TOGGLE if v.restarting => tr("Cancel restart", "Отменить перезапуск").into(),
+        TOGGLE if v.s.continuous && !v.stopping => if v.active {
+            tr("Finish recording", "Завершить запись")
+        } else {
+            tr("Start recording", "Начать запись")
+        }
+        .into(),
         TOGGLE => if v.stopping {
             tr("Stopping…", "Остановка…")
         } else if v.active {
@@ -428,7 +539,11 @@ fn caption(id: usize, v: &View) -> String {
         SAVE => if v.saving {
             tr("Saving…", "Сохранение…")
         } else if v.save_key {
-            tr("Save clip   Alt + F10", "Сохранить   Alt + F10")
+            return tr_format!(
+                "Save   {}",
+                "Сохранить   {}",
+                v.options.bindings.0[1].label()
+            );
         } else {
             tr("Save clip", "Сохранить клип")
         }
@@ -456,11 +571,19 @@ fn caption(id: usize, v: &View) -> String {
         ),
         HIDE => "Esc".into(),
         CHIME => flag(tr("Chime", "Сигнал"), v.s.chime),
-        SOUND => flag(tr("System", "Система"), v.s.sound),
+        SOUND => flag(
+            if v.s.game_audio {
+                tr("Game", "Игра")
+            } else {
+                tr("System", "Система")
+            },
+            v.s.sound,
+        ),
         MIC => flag(tr("Mic", "Микрофон"), v.s.mic),
         CURSOR => flag(tr("Cursor", "Курсор"), v.s.cursor),
         RAM => "RAM".into(),
         DISK => tr("Disk", "Диск").into(),
+        OUTPUT if v.options.game.is_some() => crate::apps::name(v.options.game.as_ref().unwrap()),
         OUTPUT => {
             if v.s.both {
                 tr("Both displays   ▾", "Оба экрана   ▾").into()
@@ -497,6 +620,11 @@ fn caption(id: usize, v: &View) -> String {
 fn button_rect(id: usize) -> RECT {
     let row = |i: usize, y| rect(114 + i as i32 * 89, y, 85, 31);
     match id {
+        100..=104 => rect(18 + (id - NAV) as i32 * 91, 585, 84, 33),
+        111..=113 if VIEW.with_borrow(|v| v.page == 4) => {
+            rect(18 + (id - 111) as i32 * 152, 270, 144, 34)
+        }
+        ROW..=LAST => rect(214, 62 + (id - ROW) as i32 * 42, 252, 34),
         TOGGLE => rect(18, 501, 204, 39),
         SAVE => rect(231, 501, 235, 39),
         FOLDER => rect(384, 418, 82, 32),
@@ -518,9 +646,10 @@ fn button_rect(id: usize) -> RECT {
         _ => unreachable!(),
     }
 }
-const BUTTONS: [usize; 29] = [
-    TOGGLE, SAVE, OUTPUT, ENCODER, 40, 41, 42, 43, 44, 45, 60, 61, 62, 63, 50, 51, 52, 53, RAM,
-    DISK, SOUND, MIC, CURSOR, CHIME, PICK, FOLDER, UPDATE, LANGUAGE, HIDE,
+const BUTTONS: [usize; 44] = [
+    100, 101, 102, 103, 104, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, TOGGLE, SAVE,
+    OUTPUT, ENCODER, 40, 41, 42, 43, 44, 45, 60, 61, 62, 63, 50, 51, 52, 53, RAM, DISK, SOUND, MIC,
+    CURSOR, CHIME, PICK, FOLDER, UPDATE, LANGUAGE, HIDE,
 ];
 
 unsafe extern "system" fn button_proc(
@@ -624,7 +753,11 @@ fn popup(hwnd: HWND, id: usize) {
             AppendMenuW(menu, 0, TOGGLE, wide(&caption(TOGGLE, &v)).as_ptr());
             AppendMenuW(
                 menu,
-                if v.active && !v.saving { 0 } else { MF_GRAYED },
+                if v.active && !v.s.continuous && !v.saving {
+                    0
+                } else {
+                    MF_GRAYED
+                },
                 SAVE,
                 wide(&caption(SAVE, &v)).as_ptr(),
             );
@@ -736,6 +869,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                     PostMessageW(hwnd, ACTION, id, 0);
                 }
             }
+            WM_DISPLAYCHANGE => {
+                PostMessageW(hwnd, ACTION, controls::RESET, 0);
+            }
+            WM_POWERBROADCAST if wp == 4 || wp == 18 => {
+                PostMessageW(
+                    hwnd,
+                    ACTION,
+                    if wp == 4 {
+                        controls::RESET
+                    } else {
+                        controls::RESUME
+                    },
+                    wp as isize,
+                );
+                return 1;
+            }
             WM_CLOSE => {
                 PostMessageW(hwnd, ACTION, HIDE, 0);
             }
@@ -766,8 +915,158 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
 }
 
 pub struct Window(pub HWND);
+thread_local! {
+    static TOAST_TEXT:RefCell<String>=const{RefCell::new(String::new())};
+}
+const TOAST_CLASS: *const u16 = w!("RustReplay.Notification");
+unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let c = Canvas(BeginPaint(hwnd, &mut ps));
+                c.fill(rect(0, 0, 382, 76), CARD, 0x353841, 0);
+                c.fill(rect(0, 0, 4, 76), ORANGE, ORANGE, 0);
+                c.label(
+                    rect(18, 9, 346, 26),
+                    tr("✓  Clip saved", "✓  Клип сохранён"),
+                    16,
+                    TEXT,
+                    600,
+                    DT_LEFT,
+                );
+                TOAST_TEXT.with_borrow(|text| {
+                    c.label(rect(18, 35, 346, 30), text, 14, MUTED, 400, DT_LEFT)
+                });
+                EndPaint(hwnd, &ps);
+            }
+            WM_NCHITTEST => return HTTRANSPARENT as isize,
+            WM_TIMER => {
+                DestroyWindow(hwnd);
+            }
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        0
+    }
+}
+impl Window {
+    pub fn saved(&self, text: &str, corner: u8) {
+        if self.visible() {
+            return;
+        }
+        unsafe {
+            let module = GetModuleHandleW(null());
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(toast_proc),
+                hInstance: module,
+                lpszClassName: TOAST_CLASS,
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let mut cursor = POINT::default();
+            GetCursorPos(&mut cursor);
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            );
+            let r = monitor.rcWork;
+            let x = if corner & 1 == 0 {
+                r.right - px(398)
+            } else {
+                r.left + px(16)
+            };
+            let y = if corner & 2 == 0 {
+                r.top + px(16)
+            } else {
+                r.bottom - px(92)
+            };
+            TOAST_TEXT.replace(text.to_owned());
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
+                TOAST_CLASS,
+                w!("Rust Replay"),
+                WS_POPUP,
+                x,
+                y,
+                px(382),
+                px(76),
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            );
+            if hwnd.is_null() {
+                self.notify(text);
+                return;
+            }
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&DWMWCP_ROUND as *const i32).cast(),
+                4,
+            );
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetTimer(hwnd, 1, 2850, None);
+        }
+    }
+}
 
 impl Window {
+    pub fn play(&self, path: &std::path::Path) -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        ensure!(
+            unsafe {
+                ShellExecuteW(
+                    self.0,
+                    w!("open"),
+                    wide.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            } as usize
+                > 32,
+            tr("Unable to open player", "Не удалось открыть плеер")
+        );
+        Ok(())
+    }
+    pub fn confirm(&self, message: &str) -> bool {
+        unsafe {
+            MessageBoxW(
+                self.0,
+                wide(message).as_ptr(),
+                w!("Rust Replay"),
+                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) == IDOK
+        }
+    }
+    pub fn choose(&self, id: usize, items: &[String]) -> Option<usize> {
+        unsafe {
+            let menu = CreatePopupMenu();
+            let mut r = RECT::default();
+            GetWindowRect(GetDlgItem(self.0, id as i32), &mut r);
+            for (i, item) in items.iter().enumerate() {
+                AppendMenuW(menu, 0, i + 1, wide(&item.replace('&', "&&")).as_ptr());
+            }
+            let index = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                r.left,
+                r.bottom,
+                0,
+                self.0,
+                null(),
+            );
+            DestroyMenu(menu);
+            (index as usize).checked_sub(1)
+        }
+    }
     pub fn create() -> Result<Option<Self>> {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
@@ -820,6 +1119,9 @@ impl Window {
                     "Не удалось создать окно"
                 )
             );
+            if !cfg!(debug_assertions) || std::env::var_os("RUST_REPLAY_UI_TEST").is_none() {
+                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,
@@ -897,8 +1199,16 @@ impl Window {
             SetWindowPos(
                 self.0,
                 HWND_TOPMOST,
-                (r.right - px(WIDTH + 16)).max(r.left),
-                r.top + (r.bottom - r.top - px(HEIGHT)).clamp(0, px(16)),
+                if VIEW.with_borrow(|v| v.options.corner & 1 == 1) {
+                    r.left + px(16)
+                } else {
+                    (r.right - px(WIDTH + 16)).max(r.left)
+                },
+                if VIEW.with_borrow(|v| v.options.corner & 2 == 2) {
+                    r.bottom - px(HEIGHT + 16)
+                } else {
+                    r.top + (r.bottom - r.top - px(HEIGHT)).clamp(0, px(16))
+                },
                 px(WIDTH),
                 px(HEIGHT),
                 SWP_SHOWWINDOW,
@@ -939,17 +1249,41 @@ impl Window {
                 }
                 for id in BUTTONS {
                     let child = GetDlgItem(self.0, id as i32);
+                    let visible = match id {
+                        100..=104 | HIDE | UPDATE | LANGUAGE | TOGGLE | SAVE => true,
+                        ROW..=LAST => {
+                            v.page != 0
+                                && !(v.page == 4
+                                    && ((114..=115).contains(&id)
+                                        || (111..=113).contains(&id) && v.gallery.file.is_none()))
+                        }
+                        _ => v.page == 0,
+                    };
+                    if (GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE != 0) != visible {
+                        ShowWindow(child, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                    }
+                    if old.page != v.page && (111..=113).contains(&id) {
+                        let r = button_rect(id);
+                        MoveWindow(child, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
+                    }
+                    if !visible {
+                        continue;
+                    }
                     let enabled = match id {
-                        SAVE => v.active && !v.saving && !v.stopping,
-                        UPDATE => !v.locked,
-                        TOGGLE => !v.stopping,
+                        100..=104 => true,
+                        ROW..=LAST => !v.restarting && controls::enabled(v, id - ROW),
+                        SAVE => v.active && !v.s.continuous && !v.saving && !v.stopping,
+                        UPDATE => !v.locked && !v.tools_busy,
+                        TOGGLE => !v.stopping && !v.tools_busy,
                         FOLDER => v.folder.is_some(),
                         HIDE | CHIME | LANGUAGE => true,
-                        _ => !v.active && !v.picking,
+                        RAM | DISK | 40..=45 if v.s.continuous => false,
+                        _ => !v.active && !v.picking && !v.restarting,
                     };
                     EnableWindow(child, enabled.into());
                     let label = caption(id, v);
-                    if old.s == v.s
+                    if old.page == v.page
+                        && old.s == v.s
                         && label == caption(id, &old)
                         && GetWindowTextLengthW(child) > 0
                         && old.active == v.active

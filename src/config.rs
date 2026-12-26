@@ -14,6 +14,21 @@ pub struct Preferences {
     #[serde(flatten)]
     pub settings: Settings,
     pub directory: Option<PathBuf>,
+    #[serde(default)]
+    pub options: Options,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Options {
+    pub game: Option<PathBuf>,
+    pub exclude: Option<PathBuf>,
+    pub profiles: std::collections::BTreeMap<PathBuf, Settings>,
+    pub automatic: bool,
+    pub startup: bool,
+    pub corner: u8,
+    pub quota: u64,
+    pub bindings: crate::keys::Bindings,
 }
 
 pub const LENGTHS: [u32; 6] = [15, 30, 60, 120, 300, 600];
@@ -122,6 +137,9 @@ pub struct Settings {
     pub encoder: Encoder,
     pub codec: Codec,
     pub adaptive: bool,
+    pub continuous: bool,
+    #[serde(skip)]
+    pub quota: u64,
     pub height: u32,
     #[serde(skip)]
     pub hwnd: usize,
@@ -139,6 +157,8 @@ impl Default for Settings {
             language: Default::default(),
             codec: Codec::H264,
             adaptive: false,
+            continuous: false,
+            quota: 0,
             height: 0,
             hwnd: 0,
             seconds: 30,
@@ -167,6 +187,15 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn valid(self) -> bool {
+        LENGTHS.contains(&self.seconds)
+            && (1..=240).contains(&self.fps)
+            && (1..=150).contains(&self.mbps)
+            && [0, 720, 1080, 1440, 2160].contains(&self.height)
+            && self.levels.iter().all(|l| *l <= 200)
+            && (1..=254).contains(&self.talk_key)
+            && self.output < 4
+    }
     pub fn audio(self) -> bool {
         self.sound || self.mic || self.discord
     }
@@ -232,13 +261,12 @@ impl Preferences {
             .and_then(|data| serde_json::from_slice::<Self>(&data).ok())
             .filter(|prefs| {
                 let s = prefs.settings;
-                LENGTHS.contains(&s.seconds)
-                    && (1..=240).contains(&s.fps)
-                    && (1..=150).contains(&s.mbps)
-                    && [0, 720, 1080, 1440, 2160].contains(&s.height)
-                    && s.levels.iter().all(|l| *l <= 200)
-                    && (1..=254).contains(&s.talk_key)
-                    && s.output < 4
+                s.valid()
+                    && prefs
+                        .options
+                        .profiles
+                        .values()
+                        .all(|profile| profile.valid())
             })
             .unwrap_or_default()
     }
@@ -327,6 +355,29 @@ pub fn size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_omits_transient_handles() -> Result<()> {
+        let profile = Settings {
+            fps: 144,
+            mbps: 38,
+            game_pid: 1,
+            hwnd: 546,
+            discord: true,
+            mic: true,
+            split: true,
+            ..Default::default()
+        };
+        let mut prefs = Preferences::default();
+        let game = PathBuf::from(r"D:\Games\Example.exe");
+        prefs.options.profiles.insert(game.clone(), profile);
+        let prefs: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs)?)?;
+        let loaded = prefs.options.profiles[&game];
+        assert!(loaded.valid());
+        assert_eq!((loaded.game_pid, loaded.hwnd), (0, 0));
+        assert_eq!((loaded.fps, loaded.mbps, loaded.tracks()), (144, 38, 4));
+        Ok(())
+    }
+
     #[test]
     fn legacy_settings_keep_microphone_off() {
         let prefs: Preferences = serde_json::from_str(
