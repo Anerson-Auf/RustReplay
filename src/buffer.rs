@@ -3,9 +3,9 @@ use anyhow::{Result, ensure};
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{Seek, Write},
+    io::{self, Read, Seek, Write},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use crate::mp4::Fragment;
@@ -14,7 +14,7 @@ const CLOCK: u64 = 90_000;
 #[derive(Clone)]
 enum Block {
     Memory(Arc<Vec<u8>>),
-    Disk(Arc<File>, usize),
+    Disk(Arc<Mutex<File>>, usize),
 }
 
 impl Block {
@@ -30,6 +30,12 @@ impl Block {
         };
         Arc::get_mut(bytes).expect("only completed groups are shared")
     }
+    fn prefix(&self, len: usize) -> Self {
+        match self {
+            Self::Memory(bytes) => Self::Memory(Arc::new(bytes[..len].to_vec())),
+            Self::Disk(file, _) => Self::Disk(file.clone(), len),
+        }
+    }
     fn seal(&mut self, dir: &Option<PathBuf>, spare: &mut Option<File>) -> Result<()> {
         let data = self.open();
         if let Some(dir) = dir {
@@ -42,7 +48,7 @@ impl Block {
             };
             file.write_all(data)?;
             file.set_len(data.len() as u64)?;
-            *self = Self::Disk(Arc::new(file), data.len());
+            *self = Self::Disk(Arc::new(Mutex::new(file)), data.len());
         } else {
             data.shrink_to_fit();
         }
@@ -51,6 +57,8 @@ impl Block {
 }
 
 struct Group {
+    // A faster encoder may already have sealed the GOP containing the common end.
+    fragments: Vec<(u64, usize)>,
     pts: u64,
     data: Block,
 }
@@ -65,10 +73,13 @@ impl Clip {
         for block in &self.0 {
             match block {
                 Block::Memory(bytes) => out.write_all(bytes)?,
-                Block::Disk(file, _) => {
-                    let mut reader = &**file;
+                Block::Disk(file, len) => {
+                    let mut reader = file.lock().unwrap();
                     reader.rewind()?;
-                    std::io::copy(&mut reader, out)?;
+                    let mut part = (&mut *reader).take(*len as u64);
+                    if io::copy(&mut part, out)? != *len as u64 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
                 }
             }
         }
@@ -83,7 +94,7 @@ pub struct Buffer {
     limit: usize,
     groups: VecDeque<Group>,
     bytes: usize,
-
+    waiting_bytes: usize,
     init: Arc<Vec<u8>>,
     end: u64,
     audio: Option<u64>,
@@ -99,6 +110,7 @@ impl Buffer {
             limit,
             groups: VecDeque::new(),
             bytes: 0,
+            waiting_bytes: 0,
             init: Arc::default(),
             end: 0,
             audio: None,
@@ -107,6 +119,16 @@ impl Buffer {
     }
 
     pub fn push(&mut self, info: Option<Fragment>, bytes: &[u8]) -> Result<()> {
+        if let Some(f) = &info {
+            ensure!(
+                match (f.start, f.end) {
+                    (Some(start), Some(end)) => start >= self.end && end >= start,
+                    (None, None) => !f.key,
+                    _ => false,
+                },
+                tr("Invalid MP4 timestamps", "Неверные временные метки MP4")
+            );
+        }
         if let Some(record) = &mut self.recording {
             record.append(bytes)?;
             if let Some(info) = info {
@@ -124,12 +146,6 @@ impl Buffer {
             self.init = Arc::new(bytes.to_vec());
             return Ok(());
         };
-        if let Some(end) = info.end {
-            self.end = end;
-        }
-        if info.audio.is_some() {
-            self.audio = info.audio;
-        }
         if info.key {
             if let Some(last) = self.groups.back_mut() {
                 if let Some(dir) = &self.dir {
@@ -139,12 +155,22 @@ impl Buffer {
             }
             self.groups.push_back(Group {
                 pts: info.start.unwrap(),
+                fragments: Vec::new(),
                 data: Block::Memory(Arc::default()),
             });
         }
+        self.end = info.end.unwrap_or(self.end);
+        self.audio = info.audio.or(self.audio);
         if let Some(group) = self.groups.back_mut() {
             group.data.open().extend_from_slice(bytes);
+            group.fragments.push((self.end, group.data.len()));
             self.bytes += bytes.len();
+        } else {
+            self.waiting_bytes += bytes.len();
+            ensure!(
+                self.waiting_bytes <= self.limit,
+                tr("No keyframes received", "Ключевые кадры отсутствуют")
+            );
         }
         while self
             .groups
@@ -165,7 +191,7 @@ impl Buffer {
         let group = self.groups.pop_front().unwrap();
         self.bytes -= group.data.len();
         if let Block::Disk(file, _) = group.data {
-            self.spare = Arc::into_inner(file);
+            self.spare = Arc::into_inner(file).and_then(|f| f.into_inner().ok());
         }
     }
 
@@ -184,7 +210,7 @@ impl Buffer {
         self.audio.map(|end| (end as i64 - self.end as i64) / 90)
     }
 
-    pub fn snapshot(&self, seconds: u32) -> Result<Clip> {
+    fn ready_start(&self) -> Result<u64> {
         ensure!(
             self.stats().0 >= 0.5 && !self.init.is_empty(),
             tr(
@@ -192,30 +218,135 @@ impl Buffer {
                 "Подождите первый ключевой кадр"
             )
         );
-        let target = self.end.saturating_sub(u64::from(seconds) * CLOCK);
+        Ok(self.groups[0].pts)
+    }
+
+    pub fn snapshot(&self, seconds: u32) -> Result<Clip> {
+        let start = self.ready_start()?;
+        self.clip(
+            self.end
+                .saturating_sub(u64::from(seconds) * CLOCK)
+                .max(start),
+            self.end,
+        )
+    }
+
+    pub fn snapshot_pair(&self, other: &Self, seconds: u32) -> Result<[Clip; 2]> {
+        let earliest = self.ready_start()?.max(other.ready_start()?);
+        let end = self.end.min(other.end);
+        ensure!(
+            end.saturating_sub(earliest) >= CLOCK / 2,
+            tr(
+                "Waiting for synchronized frames",
+                "Дождитесь синхронизации кадров"
+            )
+        );
+        let target = end.saturating_sub(u64::from(seconds) * CLOCK).max(earliest);
+        Ok([self.clip(target, end)?, other.clip(target, end)?])
+    }
+
+    fn clip(&self, target: u64, end: u64) -> Result<Clip> {
         let start = self
             .groups
             .iter()
             .rposition(|g| g.pts <= target)
             .unwrap_or(0);
-        let length = self.end.saturating_sub(self.groups[start].pts) as f32 / CLOCK as f32;
         let mut blocks = Vec::with_capacity(self.groups.len() - start + 1);
         blocks.push(Block::Memory(self.init.clone()));
-        blocks.extend(
-            self.groups
-                .range(start..self.groups.len() - 1)
-                .map(|g| g.data.clone()),
-        );
-        if let Block::Memory(open) = &self.groups.back().unwrap().data {
-            blocks.push(Block::Memory(Arc::new((**open).clone())));
+        let mut stop = self.groups[start].pts;
+        for (i, group) in self.groups.iter().enumerate().skip(start) {
+            let Some(&(pts, len)) = group.fragments.iter().rev().find(|&&(pts, _)| pts <= end)
+            else {
+                break;
+            };
+            stop = pts;
+            if i + 1 == self.groups.len() || len < group.data.len() {
+                blocks.push(group.data.prefix(len));
+                break;
+            }
+            blocks.push(group.data.clone());
         }
-        Ok(Clip(blocks, length))
+        let ticks = stop.saturating_sub(self.groups[start].pts);
+        ensure!(
+            ticks >= CLOCK / 2,
+            tr(
+                "Waiting for synchronized frames",
+                "Дождитесь синхронизации кадров"
+            )
+        );
+        Ok(Clip(blocks, ticks as f32 / CLOCK as f32))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn video(start: u64, end: u64, key: bool) -> Fragment {
+        Fragment {
+            key,
+            start: Some(start),
+            end: Some(end),
+            audio: None,
+        }
+    }
+
+    #[test]
+    fn truncated_disk_group_cannot_silently_shorten_a_clip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut ring = Buffer::new(15, 4096, Some(dir.path().into()));
+        ring.push(None, b"init")?;
+        ring.push(Some(video(0, CLOCK, true)), b"first")?;
+        ring.push(Some(video(CLOCK, 2 * CLOCK, true)), b"next")?;
+        let clip = ring.snapshot(2)?;
+        let Block::Disk(file, _) = &ring.groups[0].data else {
+            panic!("expected sealed group")
+        };
+        file.lock().unwrap().set_len(0)?;
+        assert!(clip.write(&mut Vec::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn all_shortcuts_use_the_preceding_keyframe_and_available_history() -> Result<()> {
+        let mut ring = Buffer::new(600, 4096, None);
+        ring.push(None, b"init")?;
+        ring.push(Some(video(0, CLOCK / 2, true)), &[0])?;
+        assert_eq!(ring.snapshot(300)?.1, 0.5);
+        for i in 1..=601 {
+            ring.push(
+                Some(video(i * CLOCK, i * CLOCK + CLOCK / 2, true)),
+                &[i as u8],
+            )?;
+        }
+        for seconds in [15, 60, 300, 600] {
+            let clip = ring.snapshot(seconds)?;
+            assert_eq!(clip.1, seconds as f32 + 0.5);
+            let mut out = vec![];
+            clip.write(&mut out)?;
+            assert_eq!(out.len(), seconds as usize + 5);
+            assert_eq!(out[4], (601 - seconds) as u8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_keyframes_and_backward_timestamps_fail_cleanly() -> Result<()> {
+        let mut ring = Buffer::new(15, 4, None);
+        ring.push(None, b"init")?;
+        ring.push(Some(video(0, CLOCK, false)), b"skip")?;
+        assert!(
+            ring.push(Some(video(CLOCK, 2 * CLOCK, false)), b"extra")
+                .is_err()
+        );
+        let mut ring = Buffer::new(15, 10, None);
+        ring.push(None, b"init")?;
+        ring.push(Some(video(CLOCK, 2 * CLOCK, true)), b"ok")?;
+        assert!(ring.push(Some(video(0, CLOCK / 2, true)), b"bad").is_err());
+        assert_eq!(ring.stats(), (1., 2));
+        Ok(())
+    }
+
     #[test]
     fn short_snapshot_survives_ten_minute_eviction() -> Result<()> {
         for disk in [false, true] {

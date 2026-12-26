@@ -115,12 +115,27 @@ pub fn trim(source: &Path, start: u32, end: u32, quota: u64) -> Result<String> {
     );
     let dir = source.parent().context("MP4")?;
     let len = source.metadata()?.len();
+    // Stream copy can seek back to the last keyframe even when start is past EOF.
+    if start > 0 {
+        preview(source, start).context(tr(
+            "No video at the selected start time",
+            "В выбранной точке начала нет видео",
+        ))?;
+    }
     config::check_space(dir, len + 16 * 1024 * 1024)?;
     check(len, budget(dir, quota)?)?;
     let file = tempfile::Builder::new().suffix(".part").tempfile_in(dir)?;
     let mut cmd = crate::capture::ffmpeg()?;
-    cmd.args(["-y", "-ss", &start.to_string(), "-i"])
-        .arg(source);
+    cmd.args([
+        "-xerror",
+        "-abort_on",
+        "empty_output_stream",
+        "-y",
+        "-ss",
+        &start.to_string(),
+        "-i",
+    ])
+    .arg(source);
     if end > 0 {
         cmd.args(["-t", &(end - start).to_string()]);
     }

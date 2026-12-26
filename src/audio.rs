@@ -344,6 +344,10 @@ impl Audio {
             let ids: Vec<_> = s.sources().collect();
             let mut tracks = vec![Vec::<Frame>::with_capacity(2400); ids.len()];
             let mut data = Vec::with_capacity(9_600);
+            // Inputs start separately, before the encoders and the shared audio clock.
+            for input in &self.0 {
+                input.queue.lock().unwrap().clear();
+            }
             let start = Instant::now();
             let mut sent = 0;
             // Keep a common clock even when WASAPI stops delivering silent packets.
@@ -394,6 +398,32 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn synthetic_startup_queue() -> Result<()> {
+        use std::process::Stdio;
+        let s = Settings::default();
+        let input = Input {
+            _stream: None,
+            queue: Arc::new(Mutex::new(VecDeque::from(vec![[0.8; 2]; CAPACITY]))),
+        };
+        let mut cmd = crate::capture::ffmpeg()?;
+        Audio::configure(&mut cmd, s);
+        let mut child = cmd
+            .args(["-t", "0.02", "-f", "s16le", "pipe:1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (failure, _rx) = mpsc::channel();
+        let mixer = Audio(vec![input], s).feed(vec![child.stdin.take().unwrap()], failure);
+        let out = child.wait_with_output()?;
+        mixer.join().unwrap();
+        assert!(out.status.success() && !out.stdout.is_empty());
+        assert!(out.stdout.iter().all(|&b| b == 0));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires Windows process loopback"]
     fn loopback_isolated_to_the_silent_test_process() -> Result<()> {

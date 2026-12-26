@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{self, Read},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -63,10 +63,15 @@ impl Session {
 
 fn save_batch(rings: &[Ring], dir: &Path, seconds: u32, quota: u64) -> Result<String> {
     let name = timestamp();
-    let clips: Vec<Clip> = rings
-        .iter()
-        .map(|r| r.lock().unwrap().snapshot(seconds))
-        .collect::<Result<_>>()?;
+    let clips = match rings {
+        [ring] => vec![ring.lock().unwrap().snapshot(seconds)?],
+        [left, right] => {
+            let left = left.lock().unwrap();
+            let right = right.lock().unwrap();
+            left.snapshot_pair(&right, seconds)?.into()
+        }
+        _ => bail!(tr("Invalid display count", "Неверное количество экранов")),
+    };
     let bytes = clips.iter().map(Clip::bytes).sum::<u64>() + 128 * 1024;
     config::check_space(dir, bytes + 16 * 1024 * 1024)?;
     crate::library::check(bytes, crate::library::budget(dir, quota)?)?;
@@ -74,8 +79,8 @@ fn save_batch(rings: &[Ring], dir: &Path, seconds: u32, quota: u64) -> Result<St
     if clips.len() == 1 {
         save(clips.into_iter().next().unwrap(), dir, &name)?;
         return Ok(tr_format!(
-            "{name}.mp4 · {duration:.1} s",
-            "{name}.mp4 · {duration:.1} с"
+            "{name}.mp4, {duration:.1} s",
+            "{name}.mp4, {duration:.1} с"
         ));
     }
     for (i, clip) in clips.into_iter().enumerate() {
@@ -94,8 +99,8 @@ fn save_batch(rings: &[Ring], dir: &Path, seconds: u32, quota: u64) -> Result<St
         })?;
     }
     Ok(tr_format!(
-        "2 clips · {name} · {duration:.1} s",
-        "2 клипа · {name} · {duration:.1} с"
+        "2 clips, {name}, {duration:.1} s",
+        "2 клипа, {name}, {duration:.1} с"
     ))
 }
 
@@ -123,7 +128,10 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
     if s.encoder == Encoder::Intel {
         cmd.args(["-preset", "veryfast", "-async_depth", "2"]);
     } else if s.encoder == Encoder::Amd {
+        // In low-latency mode AMF can ignore -g without explicit IDR requests.
         cmd.args([
+            "-forced_idr",
+            "1",
             "-usage",
             "lowlatency",
             "-quality",
@@ -166,6 +174,9 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
         ]);
     } else {
         cmd.args(["-fps_mode", "cfr", "-r", &s.fps.to_string()]);
+        if s.encoder == Encoder::Amd {
+            cmd.args(["-force_key_frames", "expr:gte(t,n_forced)"]);
+        }
     }
     cmd.args([
         "-video_track_timescale",
@@ -250,14 +261,48 @@ fn start_process(
         cmd.stdin(Stdio::null());
     }
     encode(&mut cmd, s, &source(output, s));
+    spawn_process(cmd, output, s, ring, signal)
+}
+
+fn encoder_name(output: u32, encoder: Encoder) -> String {
+    tr_format!(
+        "Display {}, {}",
+        "Экран {}, {}",
+        output + 1,
+        encoder.label()
+    )
+}
+
+fn diagnostic(mut stderr: impl Read) -> Option<String> {
+    // Keep draining even for a long message or non-UTF-8 driver output.
+    let mut bytes = vec![];
+    let _ = stderr.by_ref().take(4096).read_to_end(&mut bytes);
+    let _ = io::copy(&mut stderr, &mut io::sink());
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+fn spawn_process(
+    mut cmd: Command,
+    output: u32,
+    s: Settings,
+    ring: Ring,
+    signal: Sender<Result<()>>,
+) -> Result<Process> {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let errors = thread::spawn(move || {
-        let mut lines = BufReader::new(stderr).lines().map_while(Result::ok);
-        let first = lines.next();
-        for _ in lines {}
-        first
+        diagnostic(stderr).map(|reason| {
+            if s.both {
+                tr_format!("Display {}. {reason}", "Экран {}. {reason}", output + 1)
+            } else {
+                reason
+            }
+        })
     });
     let reader = thread::spawn(move || {
         let result = ingest(stdout, &ring).and_then(|_| {
@@ -266,14 +311,7 @@ fn start_process(
                 "Захват прерван. Проверьте драйвер и кодировщик"
             ))
         });
-        let _ = signal.send(result.with_context(|| {
-            tr_format!(
-                "Display {} · {}",
-                "Экран {} · {}",
-                output + 1,
-                s.encoder.label()
-            )
-        }));
+        let _ = signal.send(result.with_context(|| encoder_name(output, s.encoder)));
     });
     Ok(Process {
         child,
@@ -282,12 +320,31 @@ fn start_process(
     })
 }
 
+fn finish(mut processes: Vec<Process>, result: Result<()>) -> Result<()> {
+    for p in &mut processes {
+        let _ = p.child.kill();
+    }
+    if let Err(error) = &result {
+        let mut details = Vec::new();
+        for p in &mut processes {
+            if let Some(reason) = p.errors.take().and_then(|h| h.join().ok()).flatten() {
+                details.push(reason);
+            }
+        }
+        if !details.is_empty() {
+            bail!("{error:#}\n{}", details.join("\n"));
+        }
+    }
+    result
+}
+
 fn run(
     s: Settings,
     dir: &Path,
     rings: Vec<Ring>,
     signal: Sender<Result<()>>,
     rx: mpsc::Receiver<Result<()>>,
+    mut launch: impl FnMut(u32, Settings, Ring, Sender<Result<()>>) -> Result<Process>,
 ) -> Result<()> {
     crate::tools::check(s.hwnd != 0 || s.height != 0)?;
     if s.continuous {
@@ -320,7 +377,7 @@ fn run(
     let mut processes = Vec::new();
     for (output, ring) in s.screens().into_iter().zip(rings) {
         if let Ok(result) = rx.try_recv() {
-            return result;
+            return finish(processes, result);
         }
         if s.hwnd != 0 {
             ensure!(
@@ -328,7 +385,15 @@ fn run(
                 tr("Game closed", "Игра закрыта")
             );
         }
-        processes.push(start_process(output, s, ring, signal.clone())?);
+        match launch(output, s, ring, signal.clone()) {
+            Ok(process) => processes.push(process),
+            Err(error) => {
+                return finish(
+                    processes,
+                    Err(error.context(encoder_name(output, s.encoder))),
+                );
+            }
+        }
     }
     let mixer = audio.map(|audio| {
         audio.feed(
@@ -353,22 +418,9 @@ fn run(
             Err(_) => {}
         }
     };
-    for p in &mut processes {
-        let _ = p.child.kill();
-    }
-    let mut reason = None;
-    for p in &mut processes {
-        if let Some(errors) = p.errors.take() {
-            let detail = errors.join().ok().flatten();
-            reason = reason.or(detail);
-        }
-    }
-    drop(processes);
+    let result = finish(processes, result);
     if let Some(mixer) = mixer {
         let _ = mixer.join();
-    }
-    if let (Err(error), Some(reason)) = (&result, reason) {
-        bail!("{error:#}\n{reason}")
     }
     result
 }
@@ -396,7 +448,7 @@ pub fn start(
         stop: stop.clone(),
     };
     thread::spawn(move || {
-        let result = run(s, &dir, rings.clone(), stop, rx);
+        let result = run(s, &dir, rings.clone(), stop, rx, start_process);
         let mut saved = vec![];
         if s.continuous {
             for ring in rings {
@@ -442,6 +494,9 @@ fn save(clip: Clip, dir: &Path, name: &str) -> Result<PathBuf> {
     let tmp = tempfile::Builder::new().suffix(".part").tempfile_in(dir)?;
     let mut child = ffmpeg()?
         .args([
+            "-xerror",
+            "-abort_on",
+            "empty_output_stream",
             "-y",
             "-f",
             "mp4",
@@ -479,6 +534,9 @@ fn save(clip: Clip, dir: &Path, name: &str) -> Result<PathBuf> {
     tmp.persist_noclobber(&path)?;
     Ok(path)
 }
+
+#[cfg(test)]
+mod roundtrip;
 
 #[cfg(test)]
 mod tests {
@@ -673,6 +731,13 @@ mod tests {
         encode(&mut cmd, s, &source(s.screens()[1], s));
         let args = format!("{cmd:?}");
         assert!(args.contains("output_idx=1:framerate=240"));
+        let flags: Vec<_> = cmd.get_args().collect();
+        assert!(flags.windows(2).any(|p| p == ["-forced_idr", "1"]));
+        assert!(
+            flags
+                .windows(2)
+                .any(|p| p == ["-force_key_frames", "expr:gte(t,n_forced)"])
+        );
         assert!(
             args.contains("h264_amf") && args.contains("format=nv12") && !args.contains("nvenc")
         );

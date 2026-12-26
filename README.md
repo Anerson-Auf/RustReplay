@@ -50,7 +50,7 @@ Open **Controls** to rebind a shortcut. Press Backspace to clear it. If Alt + Z 
 | AMD AMF | CPU conversion from BGRA to NV12 for compatibility |
 | Intel Quick Sync | NV12 input to the QSV hardware encoder |
 
-**Auto** uses the primary adapter. H.264, HEVC and AV1 need encoding support in the selected GPU, driver and FFmpeg build. There is no software encoding fallback. H.264 and HEVC have been tested on NVIDIA. The AV1 container tests use synthetic software-encoded input. AMF, QSV and hardware AV1 still need device testing.
+Auto uses the primary adapter. H.264, HEVC and AV1 need encoding support in the selected GPU, driver and FFmpeg build. There is no software encoding fallback. Synthetic video tests cover H.264 on AMF and NVENC, HEVC on NVENC and software-encoded AV1 for the container. Live capture on Radeon, QSV and hardware AV1 still need device testing.
 
 ### Sound
 
@@ -59,6 +59,8 @@ Open **Controls** to rebind a shortcut. Press Backspace to clear it. If Alt + Z 
 Enable **Mix + separate** with multiple sources to keep the default stereo mix and individual AAC tracks for editing. Noise reduction and push-to-talk apply to the microphone. The panel flags an A/V timestamp difference above 120 ms.
 
 ### Storage and recovery
+
+For two displays, Rust Replay uses the earlier of the two video endpoints and the same requested time range for both clips. Each clip starts at a keyframe and includes only complete fragments. If the second save fails, the first MP4 stays in the folder.
 
 | Mode | Cost |
 | --- | --- |
@@ -91,10 +93,12 @@ cargo test --locked -p rust-replay --bin rust-replay -j 2
 cargo build --locked --release -p rust-replay --bin rust-replay -j 2
 ```
 
-The optional NVENC test generates three clips, checks their tracks and decodes each result. It requires NVIDIA hardware, FFmpeg with libaom and FFprobe.
+The optional tests below use synthetic signals and temporary files. They require FFmpeg, FFprobe and the corresponding GPU. The NVENC codec test also requires libaom. Each pair test starts two encoders and compares the mix and three separate AAC tracks in RAM and disk modes.
 
 ```powershell
 cargo test --locked -p rust-replay --bin rust-replay -j 2 nvenc_round_trip -- --ignored --nocapture
+cargo test --locked -p rust-replay --bin rust-replay -j 2 capture::roundtrip::nvenc_pair -- --ignored
+cargo test --locked -p rust-replay --bin rust-replay -j 2 capture::roundtrip::amf_ -- --ignored --test-threads=1
 ```
 
 To release, update the version in Cargo.toml and Cargo.lock. Push a matching `vX.Y.Z` tag on `main` to build the installer and standalone EXE.
