@@ -8,6 +8,7 @@ mod buffer;
 mod capture;
 mod config;
 mod directory;
+mod mp4;
 mod update;
 mod window;
 
@@ -213,9 +214,11 @@ impl App {
                 self.view.saving = true;
                 self.view.notice = tr("Saving replay…", "Сохраняю повтор…").into();
                 let d = self.dispatch.clone();
-                session.save(self.view.folder.clone().unwrap(), move |out| {
-                    d.send(Event::Saved(out))
-                });
+                session.save(
+                    self.view.folder.clone().unwrap(),
+                    self.view.s.seconds,
+                    move |out| d.send(Event::Saved(out)),
+                );
             }
             _ if !self.view.active && !self.view.picking => {
                 let s = &mut self.view.s;
@@ -227,7 +230,10 @@ impl App {
                     40..=45 => s.seconds = LENGTHS[id - LENGTH],
                     50..=53 => s.mbps = RATES[id - RATE],
                     60..=63 => s.fps = FPS[id - FRAMES],
-                    70..=72 => s.encoder = [Encoder::Auto, Encoder::Nvidia, Encoder::Amd][id - GPU],
+                    70..=73 => {
+                        s.encoder =
+                            [Encoder::Auto, Encoder::Nvidia, Encoder::Amd, Encoder::Intel][id - GPU]
+                    }
                     20..=23 => {
                         s.output = id as u32 - 20;
                         s.both = false;
@@ -381,6 +387,7 @@ impl App {
     fn refresh(&mut self) {
         if let Some(stats) = self.capture.as_ref().and_then(capture::Session::stats) {
             (self.view.seconds, self.view.bytes) = stats;
+            self.view.drift = self.capture.as_ref().and_then(capture::Session::drift);
             self.window.render(&self.view, true);
         }
     }

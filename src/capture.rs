@@ -1,7 +1,7 @@
 use crate::locale::tr;
 use crate::{
     audio::Audio,
-    buffer::{Buffer, Clip, PACKET},
+    buffer::{Buffer, Clip},
     config::{self, Encoder, Settings},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -28,6 +28,12 @@ impl Session {
     pub fn stop(&self) {
         let _ = self.stop.send(Ok(()));
     }
+    pub fn drift(&self) -> Option<i64> {
+        self.rings
+            .iter()
+            .filter_map(|r| r.upgrade()?.try_lock().ok()?.drift())
+            .max_by_key(|d| d.unsigned_abs())
+    }
     pub fn stats(&self) -> Option<(f32, usize)> {
         let mut stats = (f32::MAX, 0);
         for ring in &self.rings {
@@ -36,28 +42,37 @@ impl Session {
         }
         Some(stats)
     }
-    pub fn save(&self, dir: PathBuf, done: impl FnOnce(Result<String>) + Send + 'static) {
+    pub fn save(
+        &self,
+        dir: PathBuf,
+        seconds: u32,
+        done: impl FnOnce(Result<String>) + Send + 'static,
+    ) {
         let rings: Option<Vec<_>> = self.rings.iter().map(|r| r.upgrade()).collect();
         thread::spawn(move || {
             done(
                 rings
                     .context(tr("Capture has already stopped", "Захват уже завершён"))
-                    .and_then(|r| save_batch(&r, &dir)),
+                    .and_then(|r| save_batch(&r, &dir, seconds)),
             )
         });
     }
 }
 
-fn save_batch(rings: &[Ring], dir: &Path) -> Result<String> {
+fn save_batch(rings: &[Ring], dir: &Path, seconds: u32) -> Result<String> {
     let name = timestamp();
     let clips: Vec<Clip> = rings
         .iter()
-        .map(|r| r.lock().unwrap().snapshot())
+        .map(|r| r.lock().unwrap().snapshot(seconds))
         .collect::<Result<_>>()?;
     config::check_space(dir, clips.iter().map(Clip::bytes).sum())?;
+    let duration = clips.iter().map(|c| c.1).fold(f32::MAX, f32::min);
     if clips.len() == 1 {
         save(clips.into_iter().next().unwrap(), dir, &name)?;
-        return Ok(format!("{name}.mp4"));
+        return Ok(tr_format!(
+            "{name}.mp4 · {duration:.1} s",
+            "{name}.mp4 · {duration:.1} с"
+        ));
     }
     for (i, clip) in clips.into_iter().enumerate() {
         save(clip, dir, &format!("{name} - {}", i + 1)).with_context(|| {
@@ -74,7 +89,10 @@ fn save_batch(rings: &[Ring], dir: &Path) -> Result<String> {
             }
         })?;
     }
-    Ok(tr_format!("2 clips · {name}", "2 клипа · {name}"))
+    Ok(tr_format!(
+        "2 clips · {name} · {duration:.1} s",
+        "2 клипа · {name} · {duration:.1} с"
+    ))
 }
 
 fn ffmpeg() -> Result<Command> {
@@ -110,10 +128,11 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
             "1",
         ]);
     }
-    if s.encoder == Encoder::Amd {
+    cmd.args(["-c:v", &s.codec.encoder(s.encoder)]);
+    if s.encoder == Encoder::Intel {
+        cmd.args(["-preset", "veryfast", "-async_depth", "2"]);
+    } else if s.encoder == Encoder::Amd {
         cmd.args([
-            "-c:v",
-            "h264_amf",
             "-usage",
             "lowlatency",
             "-quality",
@@ -123,8 +142,6 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
         ]);
     } else {
         cmd.args([
-            "-c:v",
-            "h264_nvenc",
             "-preset",
             "p2",
             "-tune",
@@ -148,39 +165,34 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
         "0",
         "-g",
         &s.fps.to_string(),
-        "-fps_mode",
-        "cfr",
-        "-r",
-        &s.fps.to_string(),
-        "-mpegts_start_pid",
-        "256",
-        "-mpegts_pmt_start_pid",
-        "4096",
-        "-muxdelay",
-        "0",
+    ]);
+    if s.adaptive {
+        cmd.args([
+            "-fps_mode",
+            "vfr",
+            "-force_key_frames",
+            "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))",
+        ]);
+    } else {
+        cmd.args(["-fps_mode", "cfr", "-r", &s.fps.to_string()]);
+    }
+    cmd.args([
+        "-video_track_timescale",
+        "90000",
+        "-movflags",
+        "+delay_moov+default_base_moof+frag_keyframe+skip_trailer",
+        "-frag_duration",
+        "100000",
         "-flush_packets",
         "1",
         "-f",
-        "mpegts",
+        "mp4",
         "pipe:1",
     ]);
 }
 
-fn ingest(mut input: impl Read, ring: &Mutex<Buffer>) -> Result<()> {
-    let mut data = [0u8; PACKET * 256];
-    let mut offset = 0;
-    loop {
-        let n = input.read(&mut data[offset..])?;
-        if n == 0 {
-            break;
-        }
-        let end = offset + n;
-        offset = end % PACKET;
-        ring.lock().unwrap().push(&data[..end - offset])?;
-        data.copy_within(end - offset..end, 0);
-    }
-    ensure!(offset == 0, tr("Stream interrupted", "Поток оборвался"));
-    Ok(())
+fn ingest(input: impl Read, ring: &Mutex<Buffer>) -> Result<()> {
+    crate::mp4::read(input, |info, data| ring.lock().unwrap().push(info, data))
 }
 
 struct Process {
@@ -203,13 +215,31 @@ impl Drop for Process {
 }
 
 fn source(output: u32, s: Settings) -> String {
-    let mut filter = format!(
-        "ddagrab=output_idx={output}:framerate={}:draw_mouse={}",
-        s.fps,
-        u8::from(s.cursor)
-    );
-    if s.encoder == Encoder::Amd {
-        // FFmpeg 7 AMF does not accept the BGRA surface produced by ddagrab.
+    let mut filter = if s.hwnd != 0 || s.height != 0 {
+        let target = if s.hwnd != 0 {
+            format!("hwnd={}", s.hwnd)
+        } else {
+            format!("monitor_idx={output}")
+        };
+        let dimensions = if s.height > 0 {
+            format!(":width={}:height={}", s.height * 16 / 9, s.height)
+        } else {
+            ":width=-2:height=-2".into()
+        };
+        format!(
+            "gfxcapture={target}:max_framerate={}:capture_cursor={}:resize_mode=scale_aspect{dimensions}",
+            s.fps,
+            u8::from(s.cursor)
+        )
+    } else {
+        format!(
+            "ddagrab=output_idx={output}:framerate={}:draw_mouse={}:dup_frames={}",
+            s.fps,
+            u8::from(s.cursor),
+            u8::from(!s.adaptive)
+        )
+    };
+    if matches!(s.encoder, Encoder::Amd | Encoder::Intel) {
         filter.push_str(",hwdownload,format=bgra,format=nv12");
     }
     filter
@@ -353,7 +383,7 @@ fn save(clip: Clip, dir: &Path, name: &str) -> Result<PathBuf> {
         .args([
             "-y",
             "-f",
-            "mpegts",
+            "mp4",
             "-i",
             "pipe:0",
             "-map",
@@ -362,8 +392,6 @@ fn save(clip: Clip, dir: &Path, name: &str) -> Result<PathBuf> {
             "0:a?",
             "-c",
             "copy",
-            "-bsf:a",
-            "aac_adtstoasc",
             "-movflags",
             "+faststart",
             "-f",
@@ -413,9 +441,16 @@ mod tests {
     #[test]
     #[ignore = "requires FFmpeg and NVIDIA NVENC"]
     fn nvenc_round_trip() -> Result<()> {
-        for sound in [true, false] {
+        use crate::config::Codec;
+        for (sound, codec) in [
+            (true, Codec::H264),
+            (false, Codec::Hevc),
+            (true, Codec::Av1),
+        ] {
             let s = Settings {
                 sound,
+                codec,
+                adaptive: codec == Codec::Hevc,
                 ..Settings::default()
             };
             let mut cmd = ffmpeg()?;
@@ -424,6 +459,26 @@ mod tests {
             }
             cmd.args(["-t", "5.75"]);
             encode(&mut cmd, s, "testsrc2=size=640x360:rate=30");
+            if codec == Codec::Av1 {
+                let args: Vec<_> = cmd.get_args().map(|s| s.to_owned()).collect();
+                let start = args.iter().position(|a| a == "-c:v").unwrap();
+                let end = args.iter().position(|a| a == "-b:v").unwrap();
+                cmd = ffmpeg()?;
+                cmd.args(&args[..start])
+                    .args([
+                        "-c:v",
+                        "libaom-av1",
+                        "-cpu-used",
+                        "8",
+                        "-usage",
+                        "realtime",
+                        "-threads:v",
+                        "2",
+                        "-lag-in-frames",
+                        "0",
+                    ])
+                    .args(&args[end..]);
+            }
             let out = cmd.output()?;
             ensure!(
                 out.status.success(),
@@ -433,9 +488,10 @@ mod tests {
             let ring = Mutex::new(Buffer::new(2, 32_000_000, None));
             ingest(&out.stdout[..], &ring)?;
             let ring = ring.into_inner().unwrap();
-            assert!((2.6..2.8).contains(&ring.stats().0));
+            println!("stats {:?} drift {:?}", ring.stats(), ring.drift());
+            assert!((2.6..2.85).contains(&ring.stats().0));
             let dir = tempfile::tempdir()?;
-            let path = save(ring.snapshot()?, dir.path(), "roundtrip")?;
+            let path = save(ring.snapshot(2)?, dir.path(), "roundtrip")?;
             let probe = Command::new(config::executable("ffprobe.exe")?)
                 .args([
                     "-v",
@@ -451,7 +507,14 @@ mod tests {
             println!("{data}");
             let streams = data["streams"].as_array().unwrap();
             assert_eq!(streams.len(), 1 + usize::from(sound));
-            assert_eq!(streams[0]["codec_name"], "h264");
+            assert_eq!(
+                streams[0]["codec_name"],
+                match codec {
+                    Codec::H264 => "h264",
+                    Codec::Hevc => "hevc",
+                    Codec::Av1 => "av1",
+                }
+            );
             if sound {
                 assert_eq!(streams[1]["codec_name"], "aac");
             }

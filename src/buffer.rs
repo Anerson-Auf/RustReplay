@@ -8,9 +8,9 @@ use std::{
     sync::Arc,
 };
 
-pub const PACKET: usize = 188;
+use crate::mp4::Fragment;
 const CLOCK: u64 = 90_000;
-const MASK: u64 = (1 << 33) - 1;
+
 #[derive(Clone)]
 enum Block {
     Memory(Arc<Vec<u8>>),
@@ -55,7 +55,7 @@ struct Group {
     data: Block,
 }
 
-pub struct Clip(Vec<Block>);
+pub struct Clip(Vec<Block>, pub f32);
 
 impl Clip {
     pub fn bytes(&self) -> u64 {
@@ -83,36 +83,10 @@ pub struct Buffer {
     limit: usize,
     groups: VecDeque<Group>,
     bytes: usize,
-    tables: [[u8; PACKET]; 2],
-    end: Option<u64>,
-    complete: usize,
-}
 
-fn elapsed(start: u64, end: u64) -> u64 {
-    end.wrapping_sub(start) & MASK
-}
-
-fn video_pts(packet: &[u8]) -> Result<u64> {
-    let offset = if packet[3] & 0x20 == 0 {
-        4
-    } else {
-        5 + packet[4] as usize
-    };
-    ensure!(
-        offset + 14 <= PACKET,
-        tr("Incomplete PES header", "Неполный заголовок PES")
-    );
-    let pes = &packet[offset..];
-    ensure!(
-        pes[..3] == [0, 0, 1] && pes[7] & 128 != 0,
-        tr("Missing frame timestamp", "Нет времени кадра")
-    );
-    let p = &pes[9..];
-    Ok(((p[0] as u64 & 14) << 29)
-        | ((p[1] as u64) << 22)
-        | ((p[2] as u64 & 254) << 14)
-        | ((p[3] as u64) << 7)
-        | (p[4] as u64 >> 1))
+    init: Arc<Vec<u8>>,
+    end: u64,
+    audio: Option<u64>,
 }
 
 impl Buffer {
@@ -124,60 +98,50 @@ impl Buffer {
             limit,
             groups: VecDeque::new(),
             bytes: 0,
-            tables: [[0; PACKET]; 2],
-            end: None,
-            complete: 0,
+            init: Arc::default(),
+            end: 0,
+            audio: None,
         }
     }
 
-    pub fn push(&mut self, data: &[u8]) -> Result<()> {
-        let (packets, rest) = data.as_chunks::<PACKET>();
-        ensure!(
-            rest.is_empty(),
-            tr("Incomplete MPEG-TS packet", "Оборванный пакет MPEG-TS")
-        );
-        for p in packets {
+    pub fn push(&mut self, info: Option<Fragment>, bytes: &[u8]) -> Result<()> {
+        let Some(info) = info else {
+            self.init = Arc::new(bytes.to_vec());
+            return Ok(());
+        };
+        if let Some(end) = info.end {
+            self.end = end;
+        }
+        if info.audio.is_some() {
+            self.audio = info.audio;
+        }
+        if info.key {
+            if let Some(last) = self.groups.back_mut() {
+                if let Some(dir) = &self.dir {
+                    crate::config::check_space(dir, last.data.len() as u64 + 16 * 1024 * 1024)?;
+                }
+                last.data.seal(&self.dir, &mut self.spare)?;
+            }
+            self.groups.push_back(Group {
+                pts: info.start.unwrap(),
+                data: Block::Memory(Arc::default()),
+            });
+        }
+        if let Some(group) = self.groups.back_mut() {
+            group.data.open().extend_from_slice(bytes);
+            self.bytes += bytes.len();
+        }
+        while self
+            .groups
+            .get(1)
+            .is_some_and(|g| self.end.saturating_sub(g.pts) >= self.window)
+            || self.bytes > self.limit
+        {
             ensure!(
-                p[0] == 0x47,
-                tr("Invalid MPEG-TS signature", "Неверная сигнатура MPEG-TS")
+                self.groups.len() > 1,
+                tr("No keyframes received", "Ключевые кадры отсутствуют")
             );
-            let pid = u16::from_be_bytes([p[1], p[2]]) & 0x1fff;
-            if pid == 0 || pid == 4096 {
-                self.tables[usize::from(pid != 0)].copy_from_slice(p);
-            }
-            if pid == 256 && p[1] & 0x40 != 0 {
-                let pts = video_pts(p)?;
-                self.end = Some(pts);
-                self.complete = self.groups.back().map_or(0, |g| g.data.len());
-                if p[3] & 0x20 != 0 && p[4] > 0 && p[5] & 0x40 != 0 {
-                    if let Some(last) = self.groups.back_mut() {
-                        last.data.seal(&self.dir, &mut self.spare)?;
-                    }
-                    self.groups.push_back(Group {
-                        pts,
-                        data: Block::Memory(Arc::default()),
-                    });
-                    self.complete = 0;
-                }
-                while self
-                    .groups
-                    .get(1)
-                    .is_some_and(|g| elapsed(g.pts, pts) >= self.window)
-                {
-                    self.evict();
-                }
-            }
-            if let Some(group) = self.groups.back_mut() {
-                group.data.open().extend_from_slice(p);
-                self.bytes += PACKET;
-                while self.bytes > self.limit {
-                    ensure!(
-                        self.groups.len() > 1,
-                        tr("No keyframes received", "Ключевые кадры отсутствуют")
-                    );
-                    self.evict();
-                }
-            }
+            self.evict();
         }
         Ok(())
     }
@@ -194,118 +158,81 @@ impl Buffer {
         let ticks = self
             .groups
             .front()
-            .map_or(0, |g| elapsed(g.pts, self.end.unwrap()));
+            .map_or(0, |g| self.end.saturating_sub(g.pts));
         (ticks as f32 / CLOCK as f32, self.bytes)
     }
 
-    pub fn snapshot(&self) -> Result<Clip> {
+    pub fn drift(&self) -> Option<i64> {
+        self.audio.map(|end| (end as i64 - self.end as i64) / 90)
+    }
+
+    pub fn snapshot(&self, seconds: u32) -> Result<Clip> {
         ensure!(
-            self.stats().0 >= 0.5 && self.tables.iter().all(|t| t[0] == 0x47),
+            self.stats().0 >= 0.5 && !self.init.is_empty(),
             tr(
                 "Waiting for the first keyframe",
                 "Подождите первый ключевой кадр"
             )
         );
-        let mut blocks = Vec::with_capacity(self.groups.len() + 1);
-        blocks.push(Block::Memory(Arc::new(self.tables.concat())));
-        // Only the open GOP can still change. End it before the unfinished PES.
-        for group in self.groups.iter().take(self.groups.len() - 1) {
-            blocks.push(group.data.clone());
+        let target = self.end.saturating_sub(u64::from(seconds) * CLOCK);
+        let start = self
+            .groups
+            .iter()
+            .rposition(|g| g.pts <= target)
+            .unwrap_or(0);
+        let length = self.end.saturating_sub(self.groups[start].pts) as f32 / CLOCK as f32;
+        let mut blocks = Vec::with_capacity(self.groups.len() - start + 1);
+        blocks.push(Block::Memory(self.init.clone()));
+        blocks.extend(
+            self.groups
+                .range(start..self.groups.len() - 1)
+                .map(|g| g.data.clone()),
+        );
+        if let Block::Memory(open) = &self.groups.back().unwrap().data {
+            blocks.push(Block::Memory(Arc::new((**open).clone())));
         }
-        if self.complete > 0
-            && let Block::Memory(open) = &self.groups.back().unwrap().data
-        {
-            blocks.push(Block::Memory(Arc::new(open[..self.complete].to_vec())));
-        }
-        Ok(Clip(blocks))
+        Ok(Clip(blocks, length))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn packet(pid: u16, pts: u64, key: bool) -> [u8; PACKET] {
-        let mut p = [0; PACKET];
-        p[0] = 0x47;
-        p[1] = 0x40 | (pid >> 8) as u8;
-        p[2] = pid as u8;
-        p[3] = 0x30;
-        p[4] = 1;
-        p[5] = if key { 64 } else { 0 };
-        p[8] = 1;
-        p[13] = 128;
-        p[15..20].copy_from_slice(&[
-            ((pts >> 29) as u8 & 14) | 33,
-            (pts >> 22) as u8,
-            (pts >> 14) as u8 | 1,
-            (pts >> 7) as u8,
-            (pts << 1) as u8 | 1,
-        ]);
-        p
-    }
     #[test]
-    fn snapshot_survives_eviction_and_pts_wrap() {
-        let mut ring = Buffer::new(2, 1024 * 1024, None);
-        for pid in [0, 4096] {
-            ring.push(&packet(pid, 0, false)).unwrap();
+    fn short_snapshot_survives_ten_minute_eviction() -> Result<()> {
+        for disk in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut ring = Buffer::new(
+                if disk { 4 } else { 600 },
+                2_000_000_000,
+                disk.then(|| dir.path().into()),
+            );
+            ring.push(None, b"init")?;
+            assert!(ring.snapshot(2).is_err());
+            let mut clip = None;
+            for i in 0..700 {
+                ring.push(
+                    Some(Fragment {
+                        key: true,
+                        start: Some(i * CLOCK),
+                        end: Some((i + 1) * CLOCK),
+                        audio: Some((i + 1) * CLOCK + 900),
+                    }),
+                    &[i as u8],
+                )?;
+                if i == 10 {
+                    clip = Some(ring.snapshot(2)?);
+                }
+            }
+            assert_eq!(ring.drift(), Some(10));
+            assert_eq!(ring.stats().1, if disk { 4 } else { 600 });
+            assert!(dir.path().read_dir()?.count() <= 6);
+            drop(ring);
+            let mut data = vec![];
+            clip.unwrap().write(&mut data)?;
+            assert_eq!(data, b"init\x09\x0a");
+            assert_eq!(dir.path().read_dir()?.count(), 0);
         }
-        let start = MASK - CLOCK;
-        for i in 0..=7 {
-            ring.push(&packet(256, start + i * CLOCK / 2, i % 2 == 0))
-                .unwrap();
-        }
-        assert_eq!(ring.stats(), (2.5, 6 * PACKET));
-        let clip = ring.snapshot().unwrap();
-        for i in 4..10 {
-            ring.push(&packet(256, start + i * CLOCK, true)).unwrap();
-        }
-        let mut data = vec![];
-        clip.write(&mut data).unwrap();
-        assert_eq!(data.len(), 7 * PACKET);
-        assert_eq!(&data[2 * PACKET..3 * PACKET], &packet(256, MASK, true));
-        assert_eq!(ring.stats().0, 2.);
-    }
-
-    #[test]
-    fn ten_minutes_evict_by_timestamp_without_preallocation() {
-        let mut b = Buffer::new(600, 2_000_000_000, None);
-        for i in 0..=700 {
-            b.push(&packet(256, i * CLOCK, true)).unwrap();
-        }
-        assert_eq!(b.stats(), (600., 601 * PACKET));
-    }
-
-    #[test]
-    fn disk_uses_selected_directory_and_pins_snapshots() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ring = Buffer::new(2, 1_000_000, Some(dir.path().into()));
-        for pid in [0, 4096] {
-            ring.push(&packet(pid, 0, false)).unwrap();
-        }
-        for i in 0..=3 {
-            ring.push(&packet(256, i * CLOCK, true)).unwrap();
-        }
-        let clip = ring.snapshot().unwrap();
-        assert!(dir.path().read_dir().unwrap().count() > 0);
-        for i in 4..=20 {
-            ring.push(&packet(256, i * CLOCK, true)).unwrap();
-        }
-        assert!(dir.path().read_dir().unwrap().count() <= 6);
-        drop(ring);
-        let mut data = vec![];
-        clip.write(&mut data).unwrap();
-        assert_eq!(&data[2 * PACKET..3 * PACKET], &packet(256, CLOCK, true));
-        drop(clip);
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-    }
-
-    #[test]
-    fn rejects_broken_packets_and_partial_start() {
-        let mut ring = Buffer::new(15, 1024 * 1024, None);
-        assert!(ring.push(&[0; PACKET]).is_err());
-        assert!(ring.push(&[0x47]).is_err());
-        ring.push(&packet(256, 0, false)).unwrap();
-        assert!(ring.snapshot().is_err());
-        assert_eq!(ring.stats().1, 0);
+        Ok(())
     }
 }

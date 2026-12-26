@@ -26,6 +26,38 @@ pub enum Encoder {
     Auto,
     Nvidia,
     Amd,
+    Intel,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default, Deserialize, Serialize)]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl Codec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+    pub fn encoder(self, gpu: Encoder) -> String {
+        let prefix = match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+            Self::Av1 => "av1",
+        };
+        let suffix = match gpu {
+            Encoder::Amd => "amf",
+            Encoder::Intel => "qsv",
+            _ => "nvenc",
+        };
+        format!("{prefix}_{suffix}")
+    }
 }
 
 impl Encoder {
@@ -45,6 +77,9 @@ impl Encoder {
             if d.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0 {
                 let id = String::from_utf16_lossy(&d.DeviceID);
                 let label = String::from_utf16_lossy(&d.DeviceString);
+                if id.contains("VEN_8086") || label.contains("Intel") {
+                    return Self::Intel;
+                }
                 if id.contains("VEN_1002") || label.contains("AMD") || label.contains("Radeon") {
                     return Self::Amd;
                 }
@@ -58,6 +93,7 @@ impl Encoder {
             Self::Auto => tr("Auto", "Авто"),
             Self::Nvidia => "NVENC",
             Self::Amd => "AMF",
+            Self::Intel => "QSV",
         }
     }
 }
@@ -71,6 +107,11 @@ pub struct Settings {
     pub mic: bool,
     pub chime: bool,
     pub encoder: Encoder,
+    pub codec: Codec,
+    pub adaptive: bool,
+    pub height: u32,
+    #[serde(skip)]
+    pub hwnd: usize,
     pub seconds: u32,
     pub fps: u32,
     pub mbps: u32,
@@ -83,6 +124,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: Default::default(),
+            codec: Codec::H264,
+            adaptive: false,
+            height: 0,
+            hwnd: 0,
             seconds: 30,
             disk: false,
             both: false,
@@ -151,8 +196,9 @@ impl Preferences {
             .filter(|prefs| {
                 let s = prefs.settings;
                 LENGTHS.contains(&s.seconds)
-                    && FPS.contains(&s.fps)
-                    && RATES.contains(&s.mbps)
+                    && (1..=240).contains(&s.fps)
+                    && (1..=150).contains(&s.mbps)
+                    && [0, 720, 1080, 1440, 2160].contains(&s.height)
                     && s.output < 4
             })
             .unwrap_or_default()
@@ -211,6 +257,14 @@ pub fn check_space(path: &Path, bytes: u64) -> Result<()> {
 }
 
 pub fn executable(name: &str) -> Result<PathBuf> {
+    if matches!(name, "ffmpeg.exe" | "ffprobe.exe")
+        && let Some(local) = env::var_os("LOCALAPPDATA")
+    {
+        let path = PathBuf::from(local).join("Rust Replay/tools").join(name);
+        if path.is_absolute() && path.is_file() {
+            return Ok(path);
+        }
+    }
     env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .map(|p| p.join(name))

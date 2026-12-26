@@ -84,6 +84,7 @@ pub struct View {
     pub saving: bool,
     pub seconds: f32,
     pub bytes: usize,
+    pub drift: Option<i64>,
     pub notice: String,
     pub update: UpdateState,
     pub locked: bool,
@@ -234,6 +235,15 @@ impl Canvas {
             config::size(v.bytes as u64),
             config::size(v.bytes as u64 * 100 / 105)
         );
+        let current = if let Some(ms) = v.drift.filter(|ms| ms.unsigned_abs() > 120) {
+            tr_format!(
+                "{} buffered   ·   A/V offset {ms:+} ms",
+                "{} в буфере   ·   Смещение A/V {ms:+} мс",
+                config::size(v.bytes as u64)
+            )
+        } else {
+            current
+        };
         self.label(
             rect(34, 94, 416, 24),
             if v.active { &current } else { &estimate },
@@ -460,9 +470,14 @@ fn caption(id: usize, v: &View) -> String {
         }
         ENCODER => {
             if v.s.encoder == Encoder::Auto {
-                tr_format!("Auto · {}   ▾", "Авто · {}   ▾", v.detected.label())
+                tr_format!(
+                    "{} · Auto / {}  ▾",
+                    "{} · Авто / {}  ▾",
+                    v.s.codec.label(),
+                    v.detected.label()
+                )
             } else {
-                format!("H.264 · {}   ▾", v.s.encoder.label())
+                format!("{} · {}   ▾", v.s.codec.label(), v.s.encoder.label())
             }
         }
         40..=45 => [
@@ -560,7 +575,7 @@ fn popup(hwnd: HWND, id: usize) {
                     );
                 }
             } else if id == ENCODER {
-                for (i, e) in [Encoder::Auto, Encoder::Nvidia, Encoder::Amd]
+                for (i, e) in [Encoder::Auto, Encoder::Nvidia, Encoder::Amd, Encoder::Intel]
                     .into_iter()
                     .enumerate()
                 {
