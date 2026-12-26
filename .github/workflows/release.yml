@@ -61,5 +61,5 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --name windows --dir dist
           [[ "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA" ]]
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Rust Replay $GITHUB_REF_NAME" \
-            --notes 'Windows x64 · NVIDIA NVENC / AMD AMF. Open settings with Alt+Z or the tray icon. Choose a clip folder before starting replay. Recording requires FFmpeg (winget install Gyan.FFmpeg). Updates require GitHub CLI access to this repository. Use the -setup.exe file to install.' \
+            --notes 'Windows x64 · NVENC / AMF / Quick Sync. Press Alt+Z, select a clip folder and open Video to choose a game or codec. Rust Replay can install its own FFmpeg on demand. Updates require GitHub CLI access to this repository. Use the -setup.exe file to install.' \
             dist/*.exe

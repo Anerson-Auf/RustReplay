@@ -39,5 +39,8 @@ Source: "{#Binary}"; DestDir: "{app}"; DestName: "rust-replay.exe"; Flags: ignor
 Name: "{autoprograms}\Rust Replay"; Filename: "{app}\rust-replay.exe"
 Name: "{autodesktop}\Rust Replay"; Filename: "{app}\rust-replay.exe"; Tasks: desktopicon
 
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Rust Replay"; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\rust-replay.exe"; Description: "{cm:LaunchProgram,Rust Replay}"; Flags: postinstall nowait skipifsilent
