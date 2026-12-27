@@ -25,6 +25,7 @@ pub struct Options {
     pub exclude: Option<PathBuf>,
     pub profiles: std::collections::BTreeMap<PathBuf, Settings>,
     pub automatic: bool,
+    pub alerts: crate::sounds::Filter,
     pub corner: u8,
     pub quota: u64,
     pub bindings: crate::keys::Bindings,
@@ -388,6 +389,19 @@ mod tests {
         assert_eq!(s.fps, 60);
         assert!(s.sound && !s.mic && !s.both && s.chime);
     }
+    #[test]
+    fn muted_settings_and_alert_filter_survive_reload() {
+        let mut prefs: Preferences =
+            serde_json::from_str(r#"{"chime":false,"options":{}}"#).unwrap();
+        assert!(!prefs.settings.chime);
+        assert!(prefs.options.alerts == crate::sounds::Filter::All);
+        prefs.options.alerts = crate::sounds::Filter::Saves;
+        let prefs: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert!(!prefs.settings.chime);
+        assert!(prefs.options.alerts == crate::sounds::Filter::Saves);
+    }
+
     #[test]
     fn estimates_account_for_two_streams_and_muxing() {
         let a = Settings {

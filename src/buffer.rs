@@ -10,6 +10,7 @@ use std::{
 
 use crate::mp4::{AudioEnds, Fragment};
 const CLOCK: u64 = 90_000;
+pub const MIN_REPLAY_SECONDS: f32 = 0.5;
 
 #[derive(Clone)]
 enum Block {
@@ -219,7 +220,7 @@ impl Buffer {
 
     fn ready_start(&self) -> Result<u64> {
         ensure!(
-            self.stats().0 >= 0.5 && !self.init.is_empty(),
+            self.stats().0 >= MIN_REPLAY_SECONDS && !self.init.is_empty(),
             tr(
                 "Waiting for the first keyframe",
                 "Подождите первый ключевой кадр"

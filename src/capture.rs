@@ -193,8 +193,29 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
     ]);
 }
 
-fn ingest(input: impl Read, ring: &Mutex<Buffer>) -> Result<()> {
-    crate::mp4::read(input, |info, data| ring.lock().unwrap().push(info, data))
+fn ingest(input: impl Read, ring: &Mutex<Buffer>, ready: impl FnOnce()) -> Result<()> {
+    let mut ready = Some(ready);
+    crate::mp4::read(input, |info, data| {
+        let mut buffer = ring.lock().unwrap();
+        buffer.push(info, data)?;
+        if ready.is_some() && buffer.stats().0 >= crate::buffer::MIN_REPLAY_SECONDS {
+            drop(buffer);
+            if let Some(notify) = ready.take() {
+                notify();
+            }
+        }
+        Ok(())
+    })
+}
+
+fn when_all_ready(count: usize, ready: impl FnOnce() + Clone) -> impl FnOnce() + Clone {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let remaining = Arc::new(AtomicUsize::new(count));
+    move || {
+        if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            ready();
+        }
+    }
 }
 
 struct Process {
@@ -252,6 +273,7 @@ fn start_process(
     s: Settings,
     ring: Ring,
     signal: Sender<Result<()>>,
+    ready: impl FnOnce() + Send + 'static,
 ) -> Result<Process> {
     let mut cmd = ffmpeg()?;
     if s.audio() {
@@ -261,7 +283,7 @@ fn start_process(
         cmd.stdin(Stdio::null());
     }
     encode(&mut cmd, s, &source(output, s));
-    spawn_process(cmd, output, s, ring, signal)
+    spawn_process(cmd, output, s, ring, signal, ready)
 }
 
 fn encoder_name(output: u32, encoder: Encoder) -> String {
@@ -291,6 +313,7 @@ fn spawn_process(
     s: Settings,
     ring: Ring,
     signal: Sender<Result<()>>,
+    ready: impl FnOnce() + Send + 'static,
 ) -> Result<Process> {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let stdout = child.stdout.take().unwrap();
@@ -305,7 +328,7 @@ fn spawn_process(
         })
     });
     let reader = thread::spawn(move || {
-        let result = ingest(stdout, &ring).and_then(|_| {
+        let result = ingest(stdout, &ring, ready).and_then(|_| {
             bail!(tr(
                 "Capture stopped. Check your driver and encoder",
                 "Захват прерван. Проверьте драйвер и кодировщик"
@@ -428,6 +451,7 @@ fn run(
 pub fn start(
     s: Settings,
     dir: PathBuf,
+    ready: impl FnOnce() + Clone + Send + 'static,
     done: impl FnOnce(Result<Option<String>>) + Send + 'static,
 ) -> Session {
     let (stop, rx) = mpsc::channel();
@@ -448,7 +472,17 @@ pub fn start(
         stop: stop.clone(),
     };
     thread::spawn(move || {
-        let result = run(s, &dir, rings.clone(), stop, rx, start_process);
+        let ready = when_all_ready(rings.len(), ready);
+        let result = run(
+            s,
+            &dir,
+            rings.clone(),
+            stop,
+            rx,
+            |output, settings, ring, signal| {
+                start_process(output, settings, ring, signal, ready.clone())
+            },
+        );
         let mut saved = vec![];
         if s.continuous {
             for ring in rings {
@@ -542,6 +576,16 @@ mod roundtrip;
 mod tests {
     use super::*;
     #[test]
+    fn readiness_waits_for_both_displays() {
+        let (tx, rx) = mpsc::channel();
+        let ready = when_all_ready(2, move || tx.send(()).unwrap());
+        ready.clone()();
+        assert!(rx.try_recv().is_err());
+        ready();
+        assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    #[test]
     fn drift_uses_the_largest_signed_offset_across_displays() -> Result<()> {
         let mut rings = vec![];
         for audio in [
@@ -613,9 +657,15 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let (tx, rx) = mpsc::channel();
             let start_time = Instant::now();
-            let capture = start(s, dir.path().to_owned(), move |out| {
-                let _ = tx.send(out);
-            });
+            let (ready, started) = mpsc::channel();
+            let capture = start(
+                s,
+                dir.path().to_owned(),
+                move || ready.send(()).unwrap(),
+                move |out| {
+                    let _ = tx.send(out);
+                },
+            );
             let mut stats = (0., 0);
             while start_time.elapsed() < Duration::from_secs(7) && stats.0 < 2.8 {
                 let t = start_time.elapsed().as_millis();
@@ -640,6 +690,7 @@ mod tests {
                     stats = value;
                 }
             }
+            assert_eq!(started.try_iter().count(), 1);
             println!("continuous={continuous} stats={stats:?}");
             if !continuous {
                 let (done, saved) = mpsc::channel();
@@ -738,7 +789,7 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let ring = Mutex::new(Buffer::new(2, 8_000_000, None));
-        ingest(&out.stdout[..], &ring)?;
+        ingest(&out.stdout[..], &ring, || {})?;
         let dir = tempfile::tempdir()?;
         let path = save(
             ring.into_inner().unwrap().snapshot(2)?,
@@ -837,7 +888,7 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
             let ring = Mutex::new(Buffer::new(2, 32_000_000, None));
-            ingest(&out.stdout[..], &ring)?;
+            ingest(&out.stdout[..], &ring, || {})?;
             let ring = ring.into_inner().unwrap();
             println!("stats {:?} drift {:?}", ring.stats(), ring.drift());
             assert!((2.6..2.85).contains(&ring.stats().0));

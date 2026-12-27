@@ -15,12 +15,14 @@ mod keys;
 mod library;
 mod mp4;
 mod preview;
+mod sounds;
 mod tools;
 mod update;
 mod window;
 
 use anyhow::Result;
 use config::{Encoder, FPS, LENGTHS, Preferences, RATES};
+use sounds::Cue;
 use std::{
     path::PathBuf,
     process::Command,
@@ -29,47 +31,13 @@ use std::{
     thread,
 };
 use window::*;
-use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows_sys::{
     Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     core::w,
 };
 
-fn confirmation() {
-    static EFFECT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    let wav = EFFECT.get_or_init(|| {
-        const RATE: u32 = 24_000;
-        const SAMPLES: u32 = RATE / 5;
-        let mut bytes = Vec::with_capacity(44 + 2 * SAMPLES as usize);
-        bytes.extend(b"RIFF");
-        bytes.extend((36 + SAMPLES * 2).to_le_bytes());
-        bytes.extend(b"WAVEfmt ");
-        bytes.extend(16u32.to_le_bytes());
-        bytes.extend([1, 0, 1, 0]);
-        bytes.extend(RATE.to_le_bytes());
-        bytes.extend((RATE * 2).to_le_bytes());
-        bytes.extend([2, 0, 16, 0]);
-        bytes.extend(b"data");
-        bytes.extend((2 * SAMPLES).to_le_bytes());
-        for i in 0..SAMPLES {
-            let t = i as f32 / RATE as f32;
-            let envelope = (t * 250.).min(1.) * (-29. * t).exp();
-            let phase = std::f32::consts::TAU * (900. * t + 700. * t * t);
-            let sample = (envelope * phase.sin() * 8500.) as i16;
-            bytes.extend(sample.to_le_bytes());
-        }
-        bytes
-    });
-    unsafe {
-        PlaySoundW(
-            wav.as_ptr().cast(),
-            null_mut(),
-            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        );
-    }
-}
-
 enum Event {
+    Ready,
     Stopped(Result<Option<String>>),
     Clips(PathBuf, bool, Result<Vec<PathBuf>>),
     Loaded(u64, Result<editor::Media>),
@@ -105,6 +73,8 @@ struct App {
     dispatch: Dispatch,
     view: View,
     capture: Option<capture::Session>,
+    sounds: sounds::Player,
+    replay_ready: bool,
     viewer: Option<preview::Viewer>,
     exiting: bool,
     offer: Option<update::Update>,
@@ -176,6 +146,12 @@ impl App {
         };
         v.save_key = v.registered[1];
     }
+    fn cue(&mut self, cue: Cue) {
+        if self.view.s.chime && self.view.options.alerts.allows(cue) {
+            self.sounds.enqueue(cue);
+        }
+    }
+
     fn start(&mut self) -> Result<()> {
         let Some(dir) = self.view.folder.clone() else {
             self.window.show();
@@ -199,9 +175,13 @@ impl App {
             );
         }
         let d = self.dispatch.clone();
-        self.capture = Some(capture::start(s, dir, move |result| {
-            d.send(Event::Stopped(result))
-        }));
+        let ready = d.clone();
+        self.capture = Some(capture::start(
+            s,
+            dir,
+            move || ready.send(Event::Ready),
+            move |result| d.send(Event::Stopped(result)),
+        ));
         if s.game_pid != 0 {
             self.last_game = Some(s.game_pid);
         }
@@ -405,7 +385,10 @@ impl App {
                     self.message(tr("Start replay first", "Сначала включите повтор"));
                     return Ok(());
                 };
-                if session.stats().is_some_and(|(secs, _)| secs < 0.5) {
+                if session
+                    .stats()
+                    .is_some_and(|(secs, _)| secs < buffer::MIN_REPLAY_SECONDS)
+                {
                     self.message(tr(
                         "Waiting for the first keyframe",
                         "Подождите первый ключевой кадр",
@@ -562,9 +545,7 @@ impl App {
                     media,
                     first_frame,
                 } = result?;
-                if self.view.s.chime {
-                    confirmation();
-                }
+                self.cue(Cue::Saved);
                 let name = apps::name(&path);
                 self.view.notice = if replace {
                     tr_format!("Original replaced · {name}", "Оригинал заменён · {name}")
@@ -585,7 +566,16 @@ impl App {
                     );
                 }
             }
+            Event::Ready => {
+                if !self.view.s.continuous && !self.view.stopping {
+                    self.replay_ready = true;
+                    self.cue(Cue::Started);
+                }
+            }
             Event::Stopped(result) => {
+                if std::mem::take(&mut self.replay_ready) {
+                    self.cue(Cue::Stopped);
+                }
                 self.capture.take();
                 let manual = self.view.stopping;
                 self.view.active = false;
@@ -656,9 +646,7 @@ impl App {
                 self.view.saving = false;
                 self.space();
                 let name = result?;
-                if self.view.s.chime {
-                    confirmation();
-                }
+                self.cue(Cue::Saved);
                 self.view.notice = tr_format!("Saved   ·   {name}", "Сохранено   ·   {name}");
                 self.window.saved(&name, self.view.options.corner);
                 if self.view.page == 4
@@ -759,6 +747,8 @@ fn run() -> Result<()> {
             ..Default::default()
         },
         capture: None,
+        sounds: sounds::Player::default(),
+        replay_ready: false,
         viewer: None,
         exiting: false,
         offer: None,

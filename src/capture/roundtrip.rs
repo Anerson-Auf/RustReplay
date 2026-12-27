@@ -219,7 +219,7 @@ fn interrupted_recording_preserves_complete_fragments_and_trim_source() -> Resul
         u64::MAX,
     )?);
     let ring = Mutex::new(buffer);
-    assert!(ingest(&data[..data.len() - 10], &ring).is_err());
+    assert!(ingest(&data[..data.len() - 10], &ring, || {}).is_err());
     let mut buffer = ring.into_inner().unwrap();
     let name = buffer.recording.take().unwrap().finish()?;
     let file = dir.path().join(name);
@@ -287,7 +287,9 @@ fn early_encoder_exit_keeps_diagnostic_and_stops_launch() -> Result<()> {
                 "mp4",
                 "pipe:1",
             ]);
-            let mut p = spawn_process(cmd, output, settings, ring, signal)?;
+            let mut p = spawn_process(cmd, output, settings, ring, signal, || {
+                panic!("unexpected readiness")
+            })?;
             // Force the first encoder to fail before the second launch check.
             p.reader.take().unwrap().join().unwrap();
             Ok(p)

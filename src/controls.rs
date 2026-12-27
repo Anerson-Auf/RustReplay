@@ -58,7 +58,7 @@ pub fn label(page: usize, i: usize) -> &'static str {
             "Push-to-talk",
             tr("Panel settings", "Настройки панели"),
             tr("Panel and toast", "Панель и уведомления"),
-            tr("Save sound", "Сигнал сохранения"),
+            tr("Sound alerts", "Звуки уведомлений"),
         ][i],
         4 => "",
         _ => "",
@@ -150,7 +150,10 @@ pub fn value(v: &View, i: usize) -> String {
         }
         (3, 6) => Binding(0, s.talk_key).label(),
         (3, 8) => corners()[o.corner.min(3) as usize].into(),
-        (3, 9) => flag(s.chime),
+        (3, 9) => {
+            let mode = s.chime.then_some(o.alerts);
+            format!("{}  ▾", alert_label(mode))
+        }
         (4, 0) => v
             .gallery
             .file
@@ -185,6 +188,15 @@ pub fn value(v: &View, i: usize) -> String {
         _ => String::new(),
     }
 }
+fn alert_label(mode: Option<sounds::Filter>) -> &'static str {
+    match mode {
+        Some(sounds::Filter::All) => tr("All sounds", "Все сигналы"),
+        Some(sounds::Filter::Saves) => tr("Save only", "Только сохранение"),
+        Some(sounds::Filter::Replay) => tr("Start / stop only", "Только старт и стоп"),
+        None => tr("Off", "Выкл"),
+    }
+}
+
 fn corners() -> [&'static str; 4] {
     [
         tr("Top right", "Справа вверху"),
@@ -382,7 +394,16 @@ impl App {
                     o.corner = j as u8;
                 }
             }
-            (3, 9) => s.chime = !s.chime,
+            (3, 9) => {
+                use sounds::Filter::*;
+                let modes = [Some(All), Some(Saves), Some(Replay), None];
+                if let Some(j) = menu(&modes.map(|mode| alert_label(mode).into())) {
+                    s.chime = modes[j].is_some();
+                    if let Some(filter) = modes[j] {
+                        o.alerts = filter;
+                    }
+                }
+            }
             (4, 0) => return self.browse(true),
             (4, 1 | 3) => {
                 self.select_clip(if i == 1 { -1 } else { 1 });
