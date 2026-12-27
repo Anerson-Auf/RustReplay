@@ -74,7 +74,7 @@ struct App {
     view: View,
     capture: Option<capture::Session>,
     sounds: sounds::Player,
-    replay_announced: bool,
+    replay_ready: bool,
     viewer: Option<preview::Viewer>,
     exiting: bool,
     offer: Option<update::Update>,
@@ -152,14 +152,7 @@ impl App {
         }
     }
 
-    fn announce_replay(&mut self) {
-        if !self.replay_announced && !self.view.s.continuous && !self.view.stopping {
-            self.replay_announced = true;
-            self.cue(Cue::Started);
-        }
-    }
-
-    fn start(&mut self, manual: bool) -> Result<()> {
+    fn start(&mut self) -> Result<()> {
         let Some(dir) = self.view.folder.clone() else {
             self.window.show();
             self.message(tr(
@@ -194,9 +187,6 @@ impl App {
         }
         self.view.active = true;
         self.started = std::time::Instant::now();
-        if manual {
-            self.announce_replay();
-        }
         self.view.notice = tr(
             "Esc   ·   hide settings and keep recording",
             "Esc   ·   скрыть настройки и продолжить запись",
@@ -229,7 +219,7 @@ impl App {
                 }
             }
             self.view.restarting = false;
-            if let Err(e) = self.start(false) {
+            if let Err(e) = self.start() {
                 self.message(&format!("{e:#}"));
             }
         } else if self.view.options.automatic
@@ -249,7 +239,7 @@ impl App {
                 ..profile
             };
             self.retries = 0;
-            if let Err(e) = self.start(false) {
+            if let Err(e) = self.start() {
                 self.message(&format!("{e:#}"));
             }
         }
@@ -385,7 +375,7 @@ impl App {
                 } else if self.capture.is_some() {
                     self.stop();
                 } else {
-                    self.start(true)?;
+                    self.start()?;
                 }
             }
             SAVE | 91..=93
@@ -576,9 +566,14 @@ impl App {
                     );
                 }
             }
-            Event::Ready => self.announce_replay(),
+            Event::Ready => {
+                if !self.view.s.continuous && !self.view.stopping {
+                    self.replay_ready = true;
+                    self.cue(Cue::Started);
+                }
+            }
             Event::Stopped(result) => {
-                if std::mem::take(&mut self.replay_announced) {
+                if std::mem::take(&mut self.replay_ready) {
                     self.cue(Cue::Stopped);
                 }
                 self.capture.take();
@@ -753,7 +748,7 @@ fn run() -> Result<()> {
         },
         capture: None,
         sounds: sounds::Player::default(),
-        replay_announced: false,
+        replay_ready: false,
         viewer: None,
         exiting: false,
         offer: None,
