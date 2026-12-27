@@ -19,7 +19,7 @@
 1. Download the **setup.exe** from [Releases](https://github.com/Anerson-Auf/RustReplay/releases/latest). Open Rust Replay from the tray or press **Alt + Z**.
 2. Click **Choose folder**. Select a display on **Replay**, or pick a running game in **Video → Capture target**.
 3. Choose your audio sources. The microphone stays off until you enable it.
-4. Click **Start replay** and hide the panel with **Esc**. Press **Alt + F10** to keep a clip. A short sound and a notification confirm a successful save. **Library** opens the preview and trim controls.
+4. Click **Start replay** and hide the panel with **Esc**. Press **Alt + F10** to keep a clip. A double tap and a notification confirm a successful save. **Library** opens the preview and trim controls.
 
 Rust Replay uses an existing FFmpeg when possible. Native display capture works with FFmpeg 7.1.1 and `ddagrab`. Window capture and resizing use `gfxcapture` with HWND support. If FFmpeg is missing or lacks this filter, the panel offers to download [Gyan FFmpeg 9.1](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) once. The app verifies the 264 MB archive against a pinned SHA-256 and installs two executables under `%LOCALAPPDATA%\Rust Replay\tools`. This leaves the system PATH unchanged. Start recording again after installation.
 
@@ -34,7 +34,7 @@ Rust Replay uses an existing FFmpeg when possible. Native display capture works 
 | Push-to-talk when enabled | Hold **V** |
 | Hide settings | **Esc** or click outside |
 
-Open **Controls** to rebind a shortcut. Press Backspace to clear it. If Alt + Z is taken, the app tries Alt + Shift + Z. The screenshot shows custom bindings. This tab also controls the save sound and the corner used for the panel and notifications. The language menu follows Windows by default, with English and Russian overrides.
+Open **Controls** to rebind a shortcut. Press Backspace to clear it. If Alt + Z is taken, the app tries Alt + Shift + Z. The screenshot shows custom bindings. You can also choose which corner shows the panel and notifications. The language menu follows Windows by default, with English and Russian overrides.
 
 Check **Replay → Start with Windows** to open Rust Replay in the tray when you sign in. This setting is optional. Recording a game automatically has its own switch under **Video → Auto record games**.
 
@@ -55,6 +55,8 @@ Check **Replay → Start with Windows** to open Rust Replay in the tray when you
 Auto uses the primary adapter. H.264, HEVC and AV1 need encoding support in the selected GPU, driver and FFmpeg build. There is no software encoding fallback. Synthetic video tests cover H.264 on AMF and NVENC, HEVC on NVENC and software-encoded AV1 for the container. Live capture on Radeon, QSV and hardware AV1 still need device testing.
 
 ### Sound
+
+Under **Controls → Sound alerts**, choose all sounds, saves only, replay start and stop only, or off. **Chime** on the Replay tab mutes and restores your selection. A rising tone means every selected display has buffered enough video to save. A falling tone means replay has stopped. A double tap confirms a successful save, including a trim or a finished continuous recording.
 
 **Audio** lets you set playback, Discord and microphone gain from 0 to 200%. Choose the system mix, exclude one running app, or isolate game audio. App isolation uses Windows process loopback on Windows 11. When Discord is separate, it is removed from system playback. Choose game-only audio to isolate Discord alongside other applications.
 
