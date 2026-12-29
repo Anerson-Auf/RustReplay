@@ -196,12 +196,19 @@ fn amf_rolls_every_second() -> Result<()> {
     let ring = ring_at(&data, 52, None)?;
     let clip = ring.lock().unwrap().snapshot(2)?;
     assert!((clip.1 - 2.2).abs() < 0.01, "duration {}", clip.1);
-    let path = save(clip, dir.path(), "Replay test")?;
+    let observer = Reservation::new(dir.path(), 1)?;
+    let path = save(clip, dir.path(), "Replay test", 1)?;
     let streams = probe(&path)?;
     assert_eq!(streams[0]["nb_frames"], "66");
     let original = fs::read(&path)?;
     let clip = ring.lock().unwrap().snapshot(2)?;
-    assert!(save(clip, dir.path(), "Replay test").is_err());
+    assert!(save(clip, dir.path(), "Replay test", 1).is_err());
+    observer.check(1_000_000_000 - original.len() as u64)?;
+    assert!(
+        observer
+            .check(1_000_000_001 - original.len() as u64)
+            .is_err()
+    );
     assert_eq!(original, fs::read(path)?);
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);
     Ok(())
@@ -216,7 +223,7 @@ fn interrupted_recording_preserves_complete_fragments_and_trim_source() -> Resul
     buffer.recording = Some(library::Recording::new(
         dir.path(),
         "Replay continuous",
-        u64::MAX,
+        Reservation::new(dir.path(), 1)?,
     )?);
     let ring = Mutex::new(buffer);
     assert!(ingest(&data[..data.len() - 10], &ring, || true).is_err());

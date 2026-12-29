@@ -3,6 +3,7 @@ use crate::{
     audio::Audio,
     buffer::{Buffer, Clip},
     config::{self, Encoder, Settings},
+    library::Reservation,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -74,17 +75,18 @@ fn save_batch(rings: &[Ring], dir: &Path, seconds: u32, quota: u64) -> Result<St
     };
     let bytes = clips.iter().map(Clip::bytes).sum::<u64>() + 128 * 1024;
     config::check_space(dir, bytes + 16 * 1024 * 1024)?;
-    crate::library::check(bytes, crate::library::budget(dir, quota)?)?;
+    let budget = Reservation::new(dir, quota)?;
+    budget.check(bytes)?;
     let duration = clips.iter().map(|c| c.1).fold(f32::MAX, f32::min);
     if clips.len() == 1 {
-        save(clips.into_iter().next().unwrap(), dir, &name)?;
+        save(clips.into_iter().next().unwrap(), dir, &name, quota)?;
         return Ok(tr_format!(
             "{name}.mp4, {duration:.1} s",
             "{name}.mp4, {duration:.1} с"
         ));
     }
     for (i, clip) in clips.into_iter().enumerate() {
-        save(clip, dir, &format!("{name} - {}", i + 1)).with_context(|| {
+        save(clip, dir, &format!("{name} - {}", i + 1), quota).with_context(|| {
             if i == 0 {
                 tr(
                     "Could not save the first display",
@@ -387,7 +389,6 @@ fn run(
     crate::tools::check(s.hwnd != 0 || s.height != 0)?;
     if s.continuous {
         config::check_space(dir, 64 * 1024 * 1024)?;
-        let budget = crate::library::budget(dir, s.quota)? / rings.len() as u64;
         let name = timestamp();
         for (i, ring) in rings.iter().enumerate() {
             let name = if rings.len() > 1 {
@@ -395,12 +396,15 @@ fn run(
             } else {
                 name.clone()
             };
-            ring.lock().unwrap().recording =
-                Some(crate::library::Recording::new(dir, &name, budget)?);
+            ring.lock().unwrap().recording = Some(crate::library::Recording::new(
+                dir,
+                &name,
+                Reservation::new(dir, s.quota)?,
+            )?);
         }
     } else {
         config::check_space(dir, s.disk_bytes())?;
-        crate::library::check(1, crate::library::budget(dir, s.quota)?)?;
+        Reservation::new(dir, s.quota)?.check(1)?;
     }
     if s.disk && !s.continuous {
         tempfile::tempfile_in(dir).context(tr(
@@ -541,7 +545,7 @@ pub fn timestamp() -> String {
     )
 }
 
-fn save(clip: Clip, dir: &Path, name: &str) -> Result<PathBuf> {
+fn save(clip: Clip, dir: &Path, name: &str, quota: u64) -> Result<PathBuf> {
     let path = dir.join(format!("{name}.mp4"));
     let tmp = tempfile::Builder::new().suffix(".part").tempfile_in(dir)?;
     let mut child = ffmpeg()?
@@ -583,7 +587,10 @@ fn save(clip: Clip, dir: &Path, name: &str) -> Result<PathBuf> {
         )
     );
     written?;
+    let mut budget = Reservation::new(dir, quota)?;
+    budget.reserve(tmp.as_file().metadata()?.len())?;
     tmp.persist_noclobber(&path)?;
+    budget.commit(0);
     Ok(path)
 }
 
@@ -815,7 +822,8 @@ mod tests {
     #[test]
     fn library_limit_preserves_the_last_complete_fragment() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut file = crate::library::Recording::new(dir.path(), "Replay test", 6)?;
+        let mut file =
+            crate::library::Recording::new(dir.path(), "Replay test", Reservation::with_limit(6))?;
         file.append(b"hello")?;
         assert!(file.append(b"world").is_err());
         let name = file.finish()?;
@@ -871,6 +879,7 @@ mod tests {
             ring.into_inner().unwrap().snapshot(2)?,
             dir.path(),
             "tracks",
+            0,
         )?;
         let probe = Command::new(config::executable("ffprobe.exe")?)
             .args([
@@ -969,7 +978,7 @@ mod tests {
             println!("stats {:?} drift {:?}", ring.stats(), ring.drift());
             assert!((2.6..2.85).contains(&ring.stats().0));
             let dir = tempfile::tempdir()?;
-            let path = save(ring.snapshot(2)?, dir.path(), "roundtrip")?;
+            let path = save(ring.snapshot(2)?, dir.path(), "roundtrip", 0)?;
             let probe = Command::new(config::executable("ffprobe.exe")?)
                 .args([
                     "-v",

@@ -4,6 +4,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
 };
 
 pub fn clips(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -28,25 +29,124 @@ pub fn clips(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(list)
 }
 
-pub fn budget(dir: &Path, quota: u64) -> Result<u64> {
-    if quota == 0 {
-        return Ok(u64::MAX);
-    }
-    let mut available = quota.saturating_mul(1_000_000_000);
-    for clip in clips(dir)? {
-        available = available.saturating_sub(clip.metadata()?.len());
-    }
-    Ok(available)
+// Concurrent exports and both recording streams must count bytes still in .part files.
+type Balance = Mutex<i128>;
+pub struct Reservation {
+    balance: Arc<Balance>,
+    held: u64,
 }
 
-pub fn check(bytes: u64, limit: u64) -> Result<()> {
-    ensure!(
-        bytes <= limit,
-        tr(
-            "Library limit reached. Move clips or raise the limit.",
-            "Лимит библиотеки. Перенесите клипы или увеличьте лимит."
-        )
-    );
+impl Reservation {
+    pub fn new(dir: &Path, quota: u64) -> Result<Self> {
+        if quota == 0 {
+            return Ok(Self::with_limit(u64::MAX));
+        }
+        // Once the last writer closes, the next operation scans the folder again.
+        static ACTIVE: Mutex<Vec<(PathBuf, u64, Weak<Balance>)>> = Mutex::new(Vec::new());
+        let mut active = ACTIVE.lock().unwrap();
+        active.retain(|(_, _, balance)| balance.strong_count() > 0);
+        for (path, limit, weak) in active.iter() {
+            if path == dir
+                && *limit == quota
+                && let Some(balance) = weak.upgrade()
+            {
+                return Ok(Self { balance, held: 0 });
+            }
+        }
+        let mut available = i128::from(quota) * 1_000_000_000;
+        for clip in clips(dir)? {
+            available -= i128::from(clip.metadata()?.len());
+        }
+        let balance = Arc::new(Mutex::new(available));
+        active.push((dir.to_owned(), quota, Arc::downgrade(&balance)));
+        Ok(Self { balance, held: 0 })
+    }
+
+    pub fn with_limit(bytes: u64) -> Self {
+        Self {
+            balance: Arc::new(Mutex::new(bytes.into())),
+            held: 0,
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        (*self.balance.lock().unwrap()).clamp(0, u64::MAX.into()) as u64
+    }
+
+    pub fn check(&self, bytes: u64) -> Result<()> {
+        ensure!(bytes <= self.remaining(), limit_message());
+        Ok(())
+    }
+
+    pub fn reserve(&mut self, bytes: u64) -> Result<()> {
+        let mut available = self.balance.lock().unwrap();
+        ensure!(
+            bytes == 0 || i128::from(bytes) <= *available,
+            limit_message()
+        );
+        *available -= i128::from(bytes);
+        self.held += bytes;
+        Ok(())
+    }
+
+    fn refund(&mut self, bytes: u64) {
+        self.held -= bytes;
+        *self.balance.lock().unwrap() += i128::from(bytes);
+    }
+
+    pub fn commit(&mut self, freed: u64) {
+        self.held = 0;
+        if freed > 0 {
+            *self.balance.lock().unwrap() += i128::from(freed);
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.refund(self.held);
+    }
+}
+
+fn limit_message() -> &'static str {
+    tr(
+        "Library limit reached. Move clips or raise the limit.",
+        "Лимит библиотеки. Перенесите клипы или увеличьте лимит.",
+    )
+}
+
+#[cfg(test)]
+pub fn budget(dir: &Path, quota: u64) -> Result<u64> {
+    Ok(Reservation::new(dir, quota)?.remaining())
+}
+
+#[test]
+fn pending_recording_and_saved_clips_share_the_folder_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let mut recording = Recording::new(dir, "Replay recording", Reservation::new(dir, 1)?)?;
+    recording.append(b"video")?;
+    assert!(clips(dir)?.is_empty());
+    assert_eq!(budget(dir, 1)?, 999_999_995);
+    let mut other = Recording::new(dir, "Replay second", Reservation::new(dir, 1)?)?;
+    other.append(b"audio")?;
+    let mut export = Reservation::new(dir, 1)?;
+    assert!(export.reserve(999_999_991).is_err());
+    export.reserve(999_999_990)?;
+    assert!(recording.append(b"more").is_err());
+    drop(export);
+    drop(other);
+    assert_eq!(budget(dir, 1)?, 999_999_995);
+    let mut copy = Reservation::new(dir, 1)?;
+    copy.reserve(4)?;
+    fs::write(dir.join("Replay copy.mp4"), b"copy")?;
+    copy.commit(0);
+    drop(copy);
+    let observer = Reservation::new(dir, 1)?;
+    recording.finish()?;
+    assert_eq!(observer.remaining(), 999_999_991);
+    drop(observer);
+    assert_eq!(budget(dir, 1)?, 999_999_991);
     Ok(())
 }
 
@@ -76,42 +176,43 @@ fn library_and_quota_match_windows_clip_names() -> Result<()> {
 pub struct Recording {
     file: tempfile::NamedTempFile,
     path: PathBuf,
-    remaining: u64,
+    reservation: Reservation,
     check_at: u64,
     pub len: u64,
 }
 impl Recording {
-    pub fn new(dir: &Path, name: &str, remaining: u64) -> Result<Self> {
-        check(1, remaining)?;
+    pub fn new(dir: &Path, name: &str, reservation: Reservation) -> Result<Self> {
+        reservation.check(1)?;
         Ok(Self {
             file: tempfile::Builder::new().suffix(".part").tempfile_in(dir)?,
             path: dir.join(format!("{name}.mp4")),
-            remaining,
+            reservation,
             check_at: 0,
             len: 0,
         })
     }
     pub fn append(&mut self, bytes: &[u8]) -> Result<()> {
         let n = bytes.len() as u64;
-        check(n, self.remaining)?;
         if self.len >= self.check_at {
             config::check_space(self.path.parent().unwrap(), 64 * 1024 * 1024 + n)?;
             self.check_at = self.len + 4 * 1024 * 1024;
         }
+        self.reservation.reserve(n)?;
         if let Err(e) = self.file.write_all(bytes) {
+            self.reservation.refund(n);
             self.file.as_file().set_len(self.len)?;
             return Err(e.into());
         }
-        self.remaining -= n;
         self.len += n;
         Ok(())
     }
-    pub fn finish(self) -> Result<String> {
+    pub fn finish(mut self) -> Result<String> {
         let name = self.path.file_name().unwrap().to_string_lossy().to_string();
         self.file.persist_noclobber(self.path).context(tr(
             "Could not finalize recording",
             "Не удалось завершить запись",
         ))?;
+        self.reservation.commit(0);
         Ok(name)
     }
 }
@@ -120,7 +221,6 @@ use crate::{
     editor::{Handle, Media, Range},
     preview::{self, Viewer},
 };
-use std::sync::Arc;
 
 #[derive(Clone, Default)]
 pub struct Gallery {

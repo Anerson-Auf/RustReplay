@@ -252,11 +252,9 @@ pub fn trim(
         )
     );
     let first_frame = crate::preview::still(temp.path(), 0)?;
-    let cost = output
-        .stamp
-        .0
-        .saturating_sub(if replace { media.stamp.0 } else { 0 });
-    library::check(cost, library::budget(dir, quota)?)?;
+    let replaced = if replace { media.stamp.0 } else { 0 };
+    let mut budget = library::Reservation::new(dir, quota)?;
+    budget.reserve(output.stamp.0.saturating_sub(replaced))?;
     temp.as_file().sync_all()?;
     let path = if replace {
         media.stamp.check(source)?;
@@ -270,6 +268,7 @@ pub fn trim(
         temp.persist_noclobber(&dest)?;
         dest
     };
+    budget.commit(replaced.saturating_sub(output.stamp.0));
     Ok(Export {
         path,
         media: output,
@@ -363,6 +362,12 @@ mod tests {
             ..Range::full(media.duration)
         };
         let before = fs::read(&source)?;
+        let mut pending = library::Reservation::new(dir.path(), 1)?;
+        pending.reserve(1_000_000_000 - media.stamp.0)?;
+        assert!(trim(&source, media, range, 1, false).is_err());
+        assert_eq!(dir.path().read_dir()?.count(), 1);
+        drop(pending);
+        let observer = library::Reservation::new(dir.path(), 1)?;
         let copy = trim(&source, media, range, 1, false)?.path;
         assert_ne!(copy, source);
         assert_eq!(before, fs::read(&source)?);
@@ -378,6 +383,9 @@ mod tests {
         assert_eq!(before, fs::read(&source)?);
         drop(lock);
         let exported = trim(&source, media, range, 1, true)?;
+        let remaining = 1_000_000_000 - data.stamp.0 - exported.media.stamp.0;
+        observer.check(remaining)?;
+        assert!(observer.check(remaining + 1).is_err());
         exported.media.stamp.check(&source)?;
         let path = exported.path;
         assert_eq!(source, path);
