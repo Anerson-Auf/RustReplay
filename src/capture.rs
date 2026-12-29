@@ -381,6 +381,9 @@ fn run(
     rx: mpsc::Receiver<Result<()>>,
     mut launch: impl FnMut(u32, Settings, Ring, Sender<Result<()>>) -> Result<Process>,
 ) -> Result<()> {
+    if let Ok(result) = rx.try_recv() {
+        return result;
+    }
     crate::tools::check(s.hwnd != 0 || s.height != 0)?;
     if s.continuous {
         config::check_space(dir, 64 * 1024 * 1024)?;
@@ -404,6 +407,9 @@ fn run(
             "Could not create the buffer in the selected folder",
             "Не удалось создать буфер в выбранной папке",
         ))?;
+    }
+    if let Ok(result) = rx.try_recv() {
+        return result;
     }
     let audio = s
         .audio()
@@ -779,6 +785,30 @@ mod tests {
         unsafe {
             DestroyWindow(hwnd);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn queued_stop_skips_capture_setup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for continuous in [false, true] {
+            let s = Settings {
+                continuous,
+                sound: false,
+                ..Default::default()
+            };
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(()))?;
+            run(
+                s,
+                &dir.path().join("unavailable"),
+                vec![Arc::new(Mutex::new(Buffer::new(15, 4096, None)))],
+                tx,
+                rx,
+                |_, _, _, _| panic!("started an encoder after cancellation"),
+            )?;
+        }
+        assert_eq!(dir.path().read_dir()?.count(), 0);
         Ok(())
     }
 
