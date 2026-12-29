@@ -74,7 +74,7 @@ For two displays, Rust Replay uses the earlier of the two video endpoints and th
 
 The panel estimates storage and hourly writes. Drivers, FFmpeg and Windows file caching can use additional RAM. Replay saves and trims copy encoded streams.
 
-**Library limit** counts `Replay *.mp4` in the selected folder. Zero disables the quota. Rust Replay checks available space and stops writing at the limit. It never deletes old clips to make room. After a display change or sleep it starts a fresh buffer when the selected outputs return. An interrupted recording keeps complete fragments where possible. Failed replay encoders get up to three restart attempts after startup.
+**Library limit** counts `Replay *.mp4` in the selected folder regardless of filename case. Zero disables the quota. Rust Replay checks available space and stops writing at the limit. It never deletes old clips to make room. After a display change or sleep it starts a fresh buffer when the selected outputs return. An interrupted recording keeps complete fragments where possible. Failed replay encoders get up to three restart attempts after startup.
 
 ### Trim a clip
 

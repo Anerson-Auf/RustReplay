@@ -11,10 +11,14 @@ pub fn clips(dir: &Path) -> Result<Vec<PathBuf>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path
+        if entry
             .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("Replay ") && n.ends_with(".mp4"))
+            .as_encoded_bytes()
+            .get(..b"Replay ".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Replay "))
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
             && entry.file_type()?.is_file()
         {
             list.push(path);
@@ -43,6 +47,29 @@ pub fn check(bytes: u64, limit: u64) -> Result<()> {
             "Лимит библиотеки. Перенесите клипы или увеличьте лимит."
         )
     );
+    Ok(())
+}
+
+#[test]
+fn library_and_quota_match_windows_clip_names() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for name in [
+        "Replay Clip.mp4",
+        "Replay Copy.Mp4",
+        "Replay Test.MP4",
+        "replay 01.mp4",
+        "Replay unfinished.part",
+        "Other.mp4",
+        "Replay.mp4",
+    ] {
+        fs::write(dir.path().join(name), b"test")?;
+    }
+    fs::create_dir(dir.path().join("Replay folder.mp4"))?;
+    let files = clips(dir.path())?;
+    assert_eq!(files.len(), 4);
+    assert!(files.iter().all(|p| p.is_file()));
+    assert_eq!(budget(dir.path(), 1)?, 1_000_000_000 - 16);
+    assert_eq!(budget(dir.path(), 0)?, u64::MAX);
     Ok(())
 }
 
