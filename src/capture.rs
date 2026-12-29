@@ -193,28 +193,40 @@ fn encode(cmd: &mut Command, s: Settings, source: &str) {
     ]);
 }
 
-fn ingest(input: impl Read, ring: &Mutex<Buffer>, ready: impl FnOnce()) -> Result<()> {
-    let mut ready = Some(ready);
+fn ingest(input: impl Read, ring: &Mutex<Buffer>, ready: impl Fn() -> bool) -> Result<()> {
+    let mut notified = false;
     crate::mp4::read(input, |info, data| {
         let mut buffer = ring.lock().unwrap();
         buffer.push(info, data)?;
-        if ready.is_some() && buffer.stats().0 >= crate::buffer::MIN_REPLAY_SECONDS {
+        if !notified
+            && buffer.recording.is_none()
+            && buffer.stats().0 >= crate::buffer::MIN_REPLAY_SECONDS
+        {
             drop(buffer);
-            if let Some(notify) = ready.take() {
-                notify();
-            }
+            notified = ready();
         }
         Ok(())
     })
 }
 
-fn when_all_ready(count: usize, ready: impl FnOnce() + Clone) -> impl FnOnce() + Clone {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let remaining = Arc::new(AtomicUsize::new(count));
+fn when_all_ready(rings: Vec<Ring>, ready: impl FnOnce()) -> impl Fn() -> bool + Clone {
+    let pending = Arc::new(Mutex::new(Some(ready)));
     move || {
-        if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            ready();
+        let mut pending = pending.lock().unwrap();
+        if pending.is_none() {
+            return true;
         }
+        if let [left, right] = rings.as_slice() {
+            let left = left.lock().unwrap();
+            let right = right.lock().unwrap();
+            if left.shared_window(&right).is_err() {
+                return false;
+            }
+        }
+        let notify = pending.take().unwrap();
+        drop(pending);
+        notify();
+        true
     }
 }
 
@@ -273,7 +285,7 @@ fn start_process(
     s: Settings,
     ring: Ring,
     signal: Sender<Result<()>>,
-    ready: impl FnOnce() + Send + 'static,
+    ready: impl Fn() -> bool + Send + 'static,
 ) -> Result<Process> {
     let mut cmd = ffmpeg()?;
     if s.audio() {
@@ -313,7 +325,7 @@ fn spawn_process(
     s: Settings,
     ring: Ring,
     signal: Sender<Result<()>>,
-    ready: impl FnOnce() + Send + 'static,
+    ready: impl Fn() -> bool + Send + 'static,
 ) -> Result<Process> {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let stdout = child.stdout.take().unwrap();
@@ -451,7 +463,7 @@ fn run(
 pub fn start(
     s: Settings,
     dir: PathBuf,
-    ready: impl FnOnce() + Clone + Send + 'static,
+    ready: impl FnOnce() + Send + 'static,
     done: impl FnOnce(Result<Option<String>>) + Send + 'static,
 ) -> Session {
     let (stop, rx) = mpsc::channel();
@@ -472,7 +484,7 @@ pub fn start(
         stop: stop.clone(),
     };
     thread::spawn(move || {
-        let ready = when_all_ready(rings.len(), ready);
+        let ready = when_all_ready(rings.clone(), ready);
         let result = run(
             s,
             &dir,
@@ -576,13 +588,47 @@ mod roundtrip;
 mod tests {
     use super::*;
     #[test]
-    fn readiness_waits_for_both_displays() {
+    fn readiness_waits_for_both_displays() -> Result<()> {
+        let rings = [(); 2].map(|_| Arc::new(Mutex::new(Buffer::new(15, 4096, None))));
+        let push = |index: usize, start, end| {
+            let mut ring = rings[index].lock().unwrap();
+            if start == 0 {
+                ring.push(None, b"init")?;
+            }
+            ring.push(
+                Some(crate::mp4::Fragment {
+                    key: start == 0,
+                    start: Some(start),
+                    end: Some(end),
+                    ..Default::default()
+                }),
+                b"video",
+            )
+        };
         let (tx, rx) = mpsc::channel();
-        let ready = when_all_ready(2, move || tx.send(()).unwrap());
-        ready.clone()();
+        let ready = when_all_ready(rings.to_vec(), move || tx.send(()).unwrap());
+        // With 100 ms fragments, 25 FPS crosses 500 ms at 600 ms, from 480 ms.
+        push(0, 0, 43_200)?;
+        push(0, 43_200, 54_000)?;
+        assert!(!ready());
         assert!(rx.try_recv().is_err());
-        ready();
+        push(1, 0, 45_000)?;
+        assert!(!ready());
+        let snapshot = || {
+            rings[0]
+                .lock()
+                .unwrap()
+                .snapshot_pair(&rings[1].lock().unwrap(), 15)
+        };
+        assert!(snapshot().is_err());
+        assert!(rx.try_recv().is_err(), "announced an unsavable pair");
+        push(1, 45_000, 54_000)?;
+        assert!(ready.clone()());
+        snapshot()?;
         assert_eq!(rx.try_recv(), Ok(()));
+        assert!(ready());
+        assert!(rx.try_recv().is_err());
+        Ok(())
     }
 
     #[test]
@@ -789,7 +835,7 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let ring = Mutex::new(Buffer::new(2, 8_000_000, None));
-        ingest(&out.stdout[..], &ring, || {})?;
+        ingest(&out.stdout[..], &ring, || true)?;
         let dir = tempfile::tempdir()?;
         let path = save(
             ring.into_inner().unwrap().snapshot(2)?,
@@ -888,7 +934,7 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
             let ring = Mutex::new(Buffer::new(2, 32_000_000, None));
-            ingest(&out.stdout[..], &ring, || {})?;
+            ingest(&out.stdout[..], &ring, || true)?;
             let ring = ring.into_inner().unwrap();
             println!("stats {:?} drift {:?}", ring.stats(), ring.drift());
             assert!((2.6..2.85).contains(&ring.stats().0));

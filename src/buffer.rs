@@ -235,16 +235,30 @@ impl Buffer {
         self.clip(self.keyframe(target), self.end)
     }
 
-    pub fn snapshot_pair(&self, other: &Self, seconds: u32) -> Result<[Clip; 2]> {
+    pub fn shared_window(&self, other: &Self) -> Result<(u64, u64)> {
         let earliest = self.ready_start()?.max(other.ready_start()?);
         let end = self.end.min(other.end);
+        // A fragment straddling the shared cut cannot be included in the clip.
+        let complete = |ring: &Self| {
+            ring.groups
+                .iter()
+                .rev()
+                .flat_map(|group| group.fragments.iter().rev())
+                .find(|&&(pts, _)| pts <= end)
+                .is_some_and(|&(pts, _)| pts.saturating_sub(earliest) >= CLOCK / 2)
+        };
         ensure!(
-            end.saturating_sub(earliest) >= CLOCK / 2,
+            complete(self) && complete(other),
             tr(
                 "Waiting for synchronized frames",
                 "Дождитесь синхронизации кадров"
             )
         );
+        Ok((earliest, end))
+    }
+
+    pub fn snapshot_pair(&self, other: &Self, seconds: u32) -> Result<[Clip; 2]> {
+        let (earliest, end) = self.shared_window(other)?;
         let target = end.saturating_sub(u64::from(seconds) * CLOCK).max(earliest);
         let left = self.keyframe(target);
         let right = other.keyframe(target);

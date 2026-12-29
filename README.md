@@ -56,7 +56,7 @@ Auto uses the primary adapter. H.264, HEVC and AV1 need encoding support in the 
 
 ### Sound
 
-Under **Controls → Sound alerts**, choose all sounds, saves only, replay start and stop only, or off. **Chime** on the Replay tab mutes and restores your selection. A rising tone means the first clip is ready to save. It plays once every selected display has buffered at least half a second of video. A falling tone means replay has stopped. A double tap confirms a successful save, including a trim or a finished continuous recording.
+Under **Controls → Sound alerts**, choose all sounds, saves only, replay start and stop only, or off. **Chime** on the Replay tab mutes and restores your selection. A rising tone means the first clip is ready to save. Each display needs at least half a second of video. With two displays, only complete fragments within the shared interval count. A falling tone means replay has stopped. A double tap confirms a successful save, including a trim or a finished continuous recording.
 
 **Audio** lets you set playback, Discord and microphone gain from 0 to 200%. Choose the system mix, exclude one running app, or isolate game audio. App isolation uses Windows process loopback on Windows 11. When Discord is separate, it is removed from system playback. Choose game-only audio to isolate Discord alongside other applications.
 

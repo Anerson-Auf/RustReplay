@@ -219,7 +219,7 @@ fn interrupted_recording_preserves_complete_fragments_and_trim_source() -> Resul
         u64::MAX,
     )?);
     let ring = Mutex::new(buffer);
-    assert!(ingest(&data[..data.len() - 10], &ring, || {}).is_err());
+    assert!(ingest(&data[..data.len() - 10], &ring, || true).is_err());
     let mut buffer = ring.into_inner().unwrap();
     let name = buffer.recording.take().unwrap().finish()?;
     let file = dir.path().join(name);
