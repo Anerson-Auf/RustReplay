@@ -1219,6 +1219,10 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize)
 }
 impl Window {
     pub fn saved(&self, text: &str, corner: u8) {
+        #[cfg(test)]
+        if self.0.is_null() {
+            return;
+        }
         if self.visible() {
             return;
         }

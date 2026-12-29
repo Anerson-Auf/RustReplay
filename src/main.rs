@@ -102,6 +102,54 @@ fn retry_only_running_replay_up_to_three_times() {
     assert!(!retry_replay(3, 10, false, false));
 }
 
+#[test]
+fn recording_completion_does_not_unlock_an_unfinished_trim() -> Result<()> {
+    let mut app = App {
+        window: Window(null_mut()),
+        dispatch: Dispatch {
+            hwnd: 0,
+            tx: mpsc::channel().0,
+        },
+        view: View {
+            s: config::Settings {
+                continuous: true,
+                chime: false,
+                ..Default::default()
+            },
+            page: 4,
+            saving: true,
+            active: true,
+            stopping: true,
+            ..Default::default()
+        },
+        capture: None,
+        sounds: Default::default(),
+        replay_ready: false,
+        viewer: None,
+        exiting: false,
+        offer: None,
+        installing: false,
+        needs_tools: false,
+        retries: 0,
+        sleeping: false,
+        last_game: None,
+        started: std::time::Instant::now(),
+    };
+    app.view.gallery.range = editor::Range::full(2000);
+    app.view.gallery.range.adjust(editor::Handle::In, 500);
+    for restarting in [false, true] {
+        app.view.restarting = restarting;
+        app.event(Event::Stopped(Ok(Some("Replay test.mp4".into()))))?;
+        assert!(app.view.saving);
+        assert!(!controls::enabled(&app.view, 8));
+    }
+    let failed = Event::Trimmed(false, Err(anyhow::anyhow!("trim failed")));
+    assert!(app.event(failed).is_err());
+    assert!(!app.view.saving);
+    assert!(controls::enabled(&app.view, 8));
+    Ok(())
+}
+
 impl App {
     fn check(&mut self, manual: bool) {
         self.view.locked = true;
@@ -474,6 +522,20 @@ impl App {
         self.view.notice = msg.into();
         self.window.notify(msg);
     }
+    fn saved(&mut self, name: &str) -> Result<()> {
+        self.cue(Cue::Saved);
+        self.view.notice = tr_format!("Saved, {name}", "Сохранено, {name}");
+        self.window.saved(name, self.view.options.corner);
+        if self.view.page == 4
+            && !self.view.saving
+            && !self.view.gallery.range.changed()
+            && !self.view.gallery.playing
+        {
+            self.browse(false)?;
+        }
+        Ok(())
+    }
+
     fn event(&mut self, event: Event) -> Result<()> {
         match event {
             Event::Clips(dir, choose, clips) => {
@@ -610,7 +672,7 @@ impl App {
                 }
                 if self.view.restarting {
                     if let Ok(Some(name)) = &result {
-                        self.event(Event::Saved(Ok(name.clone())))?;
+                        self.saved(name)?;
                     }
                     self.view.notice = tr(
                         "Waiting to restart · press Stop to cancel",
@@ -619,7 +681,7 @@ impl App {
                     .into();
                 } else {
                     match result? {
-                        Some(name) => self.event(Event::Saved(Ok(name)))?,
+                        Some(name) => self.saved(&name)?,
                         None => self.message(tr("Capture stopped", "Запись остановлена")),
                     }
                 }
@@ -645,16 +707,7 @@ impl App {
             Event::Saved(result) => {
                 self.view.saving = false;
                 self.space();
-                let name = result?;
-                self.cue(Cue::Saved);
-                self.view.notice = tr_format!("Saved   ·   {name}", "Сохранено   ·   {name}");
-                self.window.saved(&name, self.view.options.corner);
-                if self.view.page == 4
-                    && !self.view.gallery.range.changed()
-                    && !self.view.gallery.playing
-                {
-                    self.browse(false)?;
-                }
+                self.saved(&result?)?;
             }
             Event::Checked(manual, result) => {
                 self.view.locked = false;
